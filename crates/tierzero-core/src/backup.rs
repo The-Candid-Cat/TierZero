@@ -15,7 +15,7 @@ pub struct FileBackupRecord {
 }
 
 /// Scans a shell command for existing regular files referenced in it, copies them into
-/// `~/.config/itgai/backups/`, and returns the backup manifest so Undo can restore exact bytes.
+/// `~/.config/tierzero/backups/`, and returns the backup manifest so Undo can restore exact bytes.
 pub fn snapshot_files_in_command(command: &str) -> Vec<FileBackupRecord> {
     let root = AppConfig::data_dir().join("backups");
     snapshot_files_in_command_to_dir(command, &root)
@@ -144,7 +144,7 @@ mod tests {
 
     #[test]
     fn snapshots_and_restores_modified_file() {
-        let base_tmp = std::env::temp_dir().join(format!("itgai-bak-suite-{}", std::process::id()));
+        let base_tmp = std::env::temp_dir().join(format!("tierzero-bak-suite-{}", std::process::id()));
         let backup_root = base_tmp.join("backups");
         let _ = fs::create_dir_all(&base_tmp);
         let tmp = base_tmp.join("sample.conf");

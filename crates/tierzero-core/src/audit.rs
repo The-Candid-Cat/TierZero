@@ -467,7 +467,7 @@ impl AuditStore {
         Ok(())
     }
 
-    /// Compact prompt summary of recent commands & active actions so Claude ALWAYS knows what IT gAI already did.
+    /// Compact prompt summary of recent commands & active actions so the AI ALWAYS knows what TierZero already did.
     pub fn recent_actions_prompt_context(&self, limit: usize) -> String {
         match self.list_commands(limit, "") {
             Ok(items) if !items.is_empty() => {
@@ -480,7 +480,7 @@ impl AuditStore {
                 }
                 out
             }
-            _ => "No commands have been run by IT gAI yet.\n".to_string(),
+            _ => "No commands have been run by TierZero yet.\n".to_string(),
         }
     }
 
@@ -661,7 +661,7 @@ mod tests {
 
     #[test]
     fn cascade_undo_plans_and_reverses_in_order() {
-        let dir = std::env::temp_dir().join(format!("itgai-audit-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("tierzero-audit-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let store = AuditStore::open_in_dir(dir.clone()).unwrap();
 

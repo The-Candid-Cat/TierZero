@@ -3,8 +3,8 @@ use egui::{
     text::LayoutJob, Color32, CornerRadius, FontFamily, FontId, Margin, RichText, ScrollArea,
     Stroke, TextFormat, Vec2, ViewportCommand,
 };
-use itgai_core::memory::NewMemoryEntry;
-use itgai_core::{
+use tierzero_core::memory::NewMemoryEntry;
+use tierzero_core::{
     build_initial_context_snapshot, default_model_for_provider, detect_provider_from_key,
     discover_local_models, execute_approved_action, fetch_provider_models, load_shell_history,
     open_path_in_file_manager, read_clipboard_text, redact_secrets, run_machine_xray,
@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 const WAKE_ADDR: &str = "127.0.0.1:47921";
 
-/// Signals an already-running IT gAI instance to pop awake & focus its prompt bar.
+/// Signals an already-running TierZero instance to pop awake & focus its prompt bar.
 pub fn try_wake_existing_instance() -> bool {
     if let Ok(mut stream) = TcpStream::connect_timeout(
         &WAKE_ADDR.parse().unwrap(),
@@ -74,7 +74,7 @@ enum WorkerEvent {
     EditModelsFetched(String, Vec<String>),
 }
 
-pub struct ItGaiApp {
+pub struct TierZeroApp {
     tab: ActiveTab,
     logs_subtab: LogsSubTab,
     mini_mode: bool,
@@ -152,7 +152,7 @@ pub struct ItGaiApp {
     rx: Receiver<WorkerEvent>,
 }
 
-impl ItGaiApp {
+impl TierZeroApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::apply_theme(&cc.egui_ctx);
 
@@ -178,7 +178,7 @@ impl ItGaiApp {
             xray_ctx.request_repaint();
         });
 
-        // 2. Localhost single-instance wake listener (`itgai --toggle` / Global Superkey wake!)
+        // 2. Localhost single-instance wake listener (`tierzero --toggle` / Global Superkey wake!)
         let wake_tx = tx.clone();
         let wake_ctx = cc.egui_ctx.clone();
         thread::spawn(move || {
@@ -205,7 +205,7 @@ impl ItGaiApp {
             let mut disk_notified = false;
 
             loop {
-                let p = itgai_core::tools::sample_health_pulse();
+                let p = tierzero_core::tools::sample_health_pulse();
                 let mut alert: Option<(String, String)> = None;
 
                 if let Some(prev) = prev_errors {
@@ -252,7 +252,7 @@ impl ItGaiApp {
                         .unwrap_or(true);
                     if can_notify {
                         last_notify = Some(Instant::now());
-                        send_os_notification("IT gAI noticed an issue", &headline);
+                        send_os_notification("TierZero noticed an issue", &headline);
                     }
                     let _ = pulse_tx.send(WorkerEvent::WatcherAlert(headline, prompt));
                 }
@@ -971,7 +971,7 @@ impl ItGaiApp {
                     ui.painter().circle_filled(rect.center(), 4.5, dot_col);
 
                     ui.label(
-                        RichText::new("IT gAI")
+                        RichText::new("TierZero")
                             .strong()
                             .size(13.5)
                             .color(theme::TEXT_PRIMARY),
@@ -1037,7 +1037,7 @@ impl ItGaiApp {
             resp.on_hover_text(&self.pulse.summary);
 
             ui.label(
-                RichText::new("IT gAI")
+                RichText::new("TierZero")
                     .size(16.0)
                     .strong()
                     .color(theme::TEXT_PRIMARY),
@@ -2043,7 +2043,7 @@ impl ItGaiApp {
                                                                 ui,
                                                                 RichText::new(format!(
                                                                     "{} · {}",
-                                                                    itgai_core::tools::format_bytes(
+                                                                    tierzero_core::tools::format_bytes(
                                                                         f.size_bytes
                                                                     ),
                                                                     f.modified
@@ -2680,7 +2680,7 @@ impl ItGaiApp {
                                 if let Ok(msgs) = self.audit_store.load_conversation_messages(c.id) {
                                     for m in msgs {
                                         ui.add_space(4.0);
-                                        let who = if m.role == "user" { "You" } else { "IT gAI" };
+                                        let who = if m.role == "user" { "You" } else { "TierZero" };
                                         let col = if m.role == "user" {
                                             theme::ACCENT
                                         } else {
@@ -3025,7 +3025,7 @@ impl ItGaiApp {
                             .clicked()
                         {
                             let raw = format!(
-                                "# IT gAI Diagnostic Bundle\n\n## Machine Profile\n{}\n## Live Health\nCPU {:.0}% | RAM {:.1}/{:.1} GB ({:.0}%) | Disk {:.1} GB free ({:.0}% used) | GPU: {}\n\n## Recent IT gAI Commands\n{}\n",
+                                "# TierZero Diagnostic Bundle\n\n## Machine Profile\n{}\n## Live Health\nCPU {:.0}% | RAM {:.1}/{:.1} GB ({:.0}%) | Disk {:.1} GB free ({:.0}% used) | GPU: {}\n\n## Recent TierZero Commands\n{}\n",
                                 self.profile.to_prompt_context(),
                                 self.pulse.cpu_pct,
                                 self.pulse.ram_used_gb,
@@ -4021,7 +4021,7 @@ impl ItGaiApp {
                     if theme::setting_toggle_row(
                         ui,
                         "Keep window on top",
-                        "Float IT gAI above your other windows while troubleshooting",
+                        "Float TierZero above your other windows while troubleshooting",
                         &mut self.config.always_on_top,
                     ) {
                         let level = if self.config.always_on_top {
@@ -4052,7 +4052,7 @@ impl ItGaiApp {
                                 );
                                 theme::wrap_label(
                                     ui,
-                                    RichText::new("Pin IT gAI to your GNOME apps launcher")
+                                    RichText::new("Pin TierZero to your GNOME apps launcher")
                                         .size(11.5)
                                         .color(theme::TEXT_MUTED),
                                 );
@@ -4077,14 +4077,14 @@ impl ItGaiApp {
                                 ui.set_width((inner_w - 110.0).max(120.0));
                                 theme::wrap_label(
                                     ui,
-                                    RichText::new("Global Wake Hotkey (Super+Alt+I)")
+                                    RichText::new("Global Wake Hotkey (Super+Alt+T)")
                                         .strong()
                                         .size(13.0)
                                         .color(theme::TEXT_PRIMARY),
                                 );
                                 theme::wrap_label(
                                     ui,
-                                    RichText::new("Pop IT gAI open from anywhere on GNOME Wayland")
+                                    RichText::new("Pop TierZero open from anywhere on GNOME Wayland")
                                         .size(11.5)
                                         .color(theme::TEXT_MUTED),
                                 );
@@ -4094,7 +4094,7 @@ impl ItGaiApp {
                                 |ui| {
                                     if theme::ghost_button(ui, "Bind Key").clicked() {
                                         match install_gnome_wake_hotkey() {
-                                            Ok(_) => self.set_toast("Bound Super+Alt+I"),
+                                            Ok(_) => self.set_toast("Bound Super+Alt+T"),
                                             Err(e) => self.set_toast(e.to_string()),
                                         }
                                     }
@@ -4108,7 +4108,7 @@ impl ItGaiApp {
     }
 }
 
-impl eframe::App for ItGaiApp {
+impl eframe::App for TierZeroApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_events(ctx);
 
@@ -4368,7 +4368,7 @@ fn build_chat_transcript(messages: &[ChatMessage]) -> String {
         let who = if m.role == ChatRole::User {
             "User"
         } else {
-            "IT gAI"
+            "TierZero"
         };
         let snippet: String = m.text.chars().take(600).collect();
         out.push_str(&format!("{}: {}\n", who, snippet.trim()));
@@ -4397,8 +4397,8 @@ fn build_local_fallback_memory(transcript: &str) -> Option<NewMemoryEntry> {
     let last_assistant = transcript
         .lines()
         .rev()
-        .find(|l| l.starts_with("IT gAI: "))
-        .map(|l| l.trim_start_matches("IT gAI: ").trim())
+        .find(|l| l.starts_with("TierZero: "))
+        .map(|l| l.trim_start_matches("TierZero: ").trim())
         .unwrap_or("");
     if first_user.is_empty() || last_assistant.is_empty() {
         return None;
@@ -4419,9 +4419,9 @@ fn build_local_fallback_memory(transcript: &str) -> Option<NewMemoryEntry> {
 /// Filters out Linux system submounts (`/etc`, `/var`, `/boot`, `/sysroot`) and deduplicates
 /// shared btrfs partitions (like `/`, `/etc`, `/var`, `/var/home`) so My PC shows real drives.
 fn deduplicated_disks(
-    disks: &[itgai_core::profile::DiskSummary],
-) -> Vec<itgai_core::profile::DiskSummary> {
-    let mut kept: Vec<itgai_core::profile::DiskSummary> = Vec::new();
+    disks: &[tierzero_core::profile::DiskSummary],
+) -> Vec<tierzero_core::profile::DiskSummary> {
+    let mut kept: Vec<tierzero_core::profile::DiskSummary> = Vec::new();
     for d in disks {
         let m = d.mount.as_str();
         if m == "/etc"
@@ -4475,7 +4475,7 @@ fn send_os_notification(title: &str, body: &str) {
     #[cfg(target_os = "linux")]
     {
         let _ = std::process::Command::new("notify-send")
-            .args(["-a", "IT gAI", "-u", "normal", title, body])
+            .args(["-a", "TierZero", "-u", "normal", title, body])
             .spawn();
     }
     #[cfg(target_os = "macos")]
@@ -4497,7 +4497,7 @@ fn send_os_notification(title: &str, body: &str) {
 fn install_gnome_wake_hotkey() -> anyhow::Result<()> {
     let exe = std::env::current_exe()?;
     let cmd = format!("{} --toggle", exe.display());
-    let slot = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/itgai/";
+    let slot = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/tierzero/";
 
     let cur = std::process::Command::new("gsettings")
         .args([
@@ -4528,13 +4528,13 @@ fn install_gnome_wake_hotkey() -> anyhow::Result<()> {
             "custom-keybindings",
             &new_list,
         ],
-        vec!["set", &schema, "name", "Wake IT gAI"],
+        vec!["set", &schema, "name", "Wake TierZero"],
         vec!["set", &schema, "command", &cmd],
-        vec!["set", &schema, "binding", "<Super><Alt>i"],
+        vec!["set", &schema, "binding", "<Super><Alt>t"],
     ] {
         let st = std::process::Command::new("gsettings").args(args).status()?;
         if !st.success() {
-            anyhow::bail!("gsettings not available (bind `itgai --toggle` in your desktop shortcut settings)");
+            anyhow::bail!("gsettings not available (bind `tierzero --toggle` in your desktop shortcut settings)");
         }
     }
     Ok(())
@@ -4543,13 +4543,13 @@ fn install_gnome_wake_hotkey() -> anyhow::Result<()> {
 #[cfg(target_os = "linux")]
 fn install_linux_desktop_entry() -> anyhow::Result<String> {
     let exe = std::env::current_exe()?;
-    let home = itgai_core::config::dirs_home();
+    let home = tierzero_core::config::dirs_home();
     let app_dir = home.join(".local/share/applications");
     std::fs::create_dir_all(&app_dir)?;
-    let desktop_file = app_dir.join("itgai.desktop");
+    let desktop_file = app_dir.join("tierzero.desktop");
     let content = format!(
         "[Desktop Entry]\n\
-         Name=IT gAI\n\
+         Name=TierZero\n\
          Comment=Lightweight desktop IT guy with persistent Machine Memory\n\
          Exec={}\n\
          Terminal=false\n\

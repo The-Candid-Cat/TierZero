@@ -226,9 +226,9 @@ impl MemoryStore {
     pub fn sync_markdown(&self) -> Result<()> {
         let items = self.list(200)?;
         let mut md = String::from(
-            "# IT gAI — Machine Memory Ledger\n\n\
+            "# TierZero — Machine Memory Ledger\n\n\
              This file is automatically synced from your local Fix & Workaround database.\n\
-             IT gAI reads this memory so it never forgets settings, workarounds, or past fixes on your device.\n\n",
+             TierZero reads this memory so it never forgets settings, workarounds, or past fixes on your device.\n\n",
         );
         if items.is_empty() {
             md.push_str("_No saved fixes or device notes yet._\n");
@@ -302,7 +302,7 @@ mod tests {
 
     #[test]
     fn memory_crud_and_markdown_sync() {
-        let dir = std::env::temp_dir().join(format!("itgai-mem-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("tierzero-mem-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let store = MemoryStore::open_in_dir(dir.clone()).unwrap();
         let added = store

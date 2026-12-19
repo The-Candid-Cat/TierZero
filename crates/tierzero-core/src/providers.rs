@@ -640,7 +640,7 @@ pub fn summarize_fix_for_memory(
 }
 
 /// Distills a finished chat into a concise Machine Memory entry when the user starts a new chat,
-/// so IT gAI always remembers past investigations, findings, and changes without resuming old threads.
+/// so TierZero always remembers past investigations, findings, and changes without resuming old threads.
 pub fn summarize_chat_for_memory(
     summarizer: &ModelEntry,
     transcript: &str,
@@ -800,7 +800,7 @@ fn tool_specs() -> Vec<(&'static str, &'static str, Value)> {
         ),
         (
             "refresh_live_context",
-            "Refreshes the live machine snapshot (CPU/RAM/GPU/Disk health, latest Machine Memory, recent IT gAI Command Log, and recent user terminal history). Call this ONLY if the conversation shifts to a new topic or you suspect system state changed since the chat started.",
+            "Refreshes the live machine snapshot (CPU/RAM/GPU/Disk health, latest Machine Memory, recent TierZero Command Log, and recent user terminal history). Call this ONLY if the conversation shifts to a new topic or you suspect system state changed since the chat started.",
             json!({ "type": "object", "properties": {} }),
         ),
         (

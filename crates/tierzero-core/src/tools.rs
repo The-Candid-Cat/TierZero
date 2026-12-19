@@ -54,7 +54,7 @@ pub struct ProposedAction {
     pub undo_command: String,
     /// Plain-English explanation of how to undo
     pub undo_hint: String,
-    /// Optional ID of an earlier IT gAI logged action that this builds on
+    /// Optional ID of an earlier TierZero logged action that this builds on
     pub depends_on_action_id: Option<i64>,
 }
 
@@ -158,7 +158,7 @@ pub fn execute_shell_command(
         // Trigger real Windows UAC elevation via Start-Process -Verb RunAs using Rust-encoded
         // UTF-16LE Base64 (`-EncodedCommand`) so quotes, `$`, pipes, and spaces NEVER break parsing.
         let out_file = std::env::temp_dir().join(format!(
-            "itgai-uac-{}-{}.log",
+            "tierzero-uac-{}-{}.log",
             std::process::id(),
             chrono::Utc::now().timestamp_millis()
         ));

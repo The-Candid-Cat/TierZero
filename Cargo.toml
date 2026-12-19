@@ -1,8 +1,8 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/itgai-core",
-    "crates/itgai-app",
+    "crates/tierzero-core",
+    "crates/tierzero-app",
 ]
 
 [workspace.package]

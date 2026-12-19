@@ -17,22 +17,22 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            artifact: itgai-linux-x86_64.tar.gz
-            bin: itgai
+            artifact: tierzero-linux-x86_64.tar.gz
+            bin: tierzero
           - os: macos-14
             target: aarch64-apple-darwin
-            artifact: itgai-macos-arm64.tar.gz
-            bin: itgai
+            artifact: tierzero-macos-arm64.tar.gz
+            bin: tierzero
             run_tests: true
           - os: macos-14
             target: x86_64-apple-darwin
-            artifact: itgai-macos-x86_64.tar.gz
-            bin: itgai
+            artifact: tierzero-macos-x86_64.tar.gz
+            bin: tierzero
             run_tests: false
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            artifact: itgai-windows-x86_64.zip
-            bin: itgai.exe
+            artifact: tierzero-windows-x86_64.zip
+            bin: tierzero.exe
             run_tests: true
     runs-on: ${{ matrix.os }}
     steps:
@@ -45,7 +45,7 @@ jobs:
         if: matrix.run_tests != false
         run: cargo test --workspace
       - name: Build release binary
-        run: cargo build --release --target ${{ matrix.target }} -p itgai-app
+        run: cargo build --release --target ${{ matrix.target }} -p tierzero-app
       - name: Package (Unix)
         if: runner.os != 'Windows'
         run: |

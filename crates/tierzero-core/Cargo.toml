@@ -1,5 +1,5 @@
 [package]
-name = "itgai-core"
+name = "tierzero-core"
 version.workspace = true
 edition.workspace = true
 

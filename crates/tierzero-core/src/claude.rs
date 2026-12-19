@@ -117,7 +117,7 @@ pub fn build_initial_context_snapshot(
     ));
     live_context.push_str("\n## 2. MACHINE MEMORY LEDGER\n");
     live_context.push_str(&memory.to_prompt_context(25));
-    live_context.push_str("\n## 3. RECENT IT gAI COMMAND & ACTION LOG\n");
+    live_context.push_str("\n## 3. RECENT TIERZERO COMMAND & ACTION LOG\n");
     live_context.push_str(&audit.recent_actions_prompt_context(15));
     live_context.push_str("\n## 4. USER'S RECENT TERMINAL HISTORY (Redacted)\n");
     live_context.push_str(&shell_history_prompt_context(15, config.redaction_enabled));
@@ -1333,7 +1333,7 @@ fn parse_dual_response(raw: &str) -> (Option<String>, Option<String>) {
 }
 
 fn build_static_system_prompt(_config: &AppConfig) -> String {
-    "You are IT gAI, a fast, sharp desktop IT technician living directly on the user's computer.\n\
+    "You are TierZero, a fast, sharp desktop IT technician living directly on the user's computer.\n\
      DUAL-MODE OUTPUT (REQUIRED ON EVERY FINAL REPLY):\n\
      Always include BOTH a Plain English version AND a Technical version in your final reply using exact XML tags so the user can switch instantly:\n\
      <plain>\n\

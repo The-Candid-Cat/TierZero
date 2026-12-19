@@ -1,9 +1,9 @@
 mod app;
 mod theme;
 
-use app::{try_wake_existing_instance, ItGaiApp};
+use app::{try_wake_existing_instance, TierZeroApp};
 use egui::{IconData, Vec2, ViewportBuilder, WindowLevel};
-use itgai_core::{AppConfig, MachineProfile};
+use tierzero_core::{AppConfig, MachineProfile};
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -14,9 +14,9 @@ fn main() -> eframe::Result<()> {
     }
     if args.iter().any(|a| a == "--cli-check") {
         let profile = MachineProfile::collect();
-        let pulse = itgai_core::tools::sample_health_pulse();
-        let xray = itgai_core::run_machine_xray();
-        println!("=== IT gAI Machine Profile ===");
+        let pulse = tierzero_core::tools::sample_health_pulse();
+        let xray = tierzero_core::run_machine_xray();
+        println!("=== TierZero Machine Profile ===");
         println!("{}", profile.to_prompt_context());
         println!("=== Live Health Pulse ===");
         println!(
@@ -47,7 +47,7 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
-            .with_title("IT gAI — Desktop IT Helper")
+            .with_title("TierZero — Desktop IT Helper")
             .with_inner_size(Vec2::new(480.0, 700.0))
             .with_min_inner_size(Vec2::new(230.0, 48.0))
             .with_window_level(window_level)
@@ -56,9 +56,9 @@ fn main() -> eframe::Result<()> {
     };
 
     eframe::run_native(
-        "IT gAI",
+        "TierZero",
         options,
-        Box::new(|cc| Ok(Box::new(ItGaiApp::new(cc)))),
+        Box::new(|cc| Ok(Box::new(TierZeroApp::new(cc)))),
     )
 }
 

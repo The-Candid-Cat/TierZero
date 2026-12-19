@@ -145,14 +145,29 @@ impl Default for AppConfig {
 
 impl AppConfig {
     pub fn data_dir() -> PathBuf {
-        if let Some(proj) = ProjectDirs::from("ai", "itgai", "IT-gAI") {
-            let dir = proj.config_dir().to_path_buf();
-            let _ = fs::create_dir_all(&dir);
-            return dir;
+        let dir = if let Some(proj) = ProjectDirs::from("ai", "tierzero", "TierZero") {
+            proj.config_dir().to_path_buf()
+        } else {
+            dirs_home().join(".tierzero")
+        };
+        let _ = fs::create_dir_all(&dir);
+
+        // One-time seamless migration from legacy `IT-gAI` config directory if present
+        if !dir.join("config.json").exists() {
+            if let Some(legacy_proj) = ProjectDirs::from("ai", "itgai", "IT-gAI") {
+                let legacy_dir = legacy_proj.config_dir();
+                if legacy_dir.exists() && legacy_dir != dir {
+                    for fname in ["config.json", "memory.db", "memory.md", "history.db", "profile.json"] {
+                        let src = legacy_dir.join(fname);
+                        let dst = dir.join(fname);
+                        if src.exists() && !dst.exists() {
+                            let _ = fs::copy(&src, &dst);
+                        }
+                    }
+                }
+            }
         }
-        let fallback = dirs_home().join(".itgai");
-        let _ = fs::create_dir_all(&fallback);
-        fallback
+        dir
     }
 
     pub fn config_path() -> PathBuf {
