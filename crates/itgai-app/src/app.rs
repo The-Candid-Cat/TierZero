@@ -52,8 +52,10 @@ enum WorkerEvent {
 
 pub struct ItGaiApp {
     tab: ActiveTab,
+    show_home_dashboard: bool,
     logs_subtab: LogsSubTab,
     mini_mode: bool,
+    show_add_model_form: bool,
     config: AppConfig,
     profile: MachineProfile,
     memory_store: MemoryStore,
@@ -165,10 +167,13 @@ impl ItGaiApp {
             summary: "Healthy".into(),
         };
 
+        let show_add_model_form = !config.has_any_model();
         Self {
             tab: ActiveTab::Ask,
+            show_home_dashboard: true,
             logs_subtab: LogsSubTab::Commands,
             mini_mode: false,
+            show_add_model_form,
             config,
             profile,
             memory_store,
@@ -292,6 +297,7 @@ impl ItGaiApp {
             return;
         }
         self.tab = ActiveTab::Ask;
+        self.show_home_dashboard = false;
         let session_id = self.ensure_session(&trimmed);
         let _ = self
             .audit_store
@@ -558,7 +564,17 @@ impl ItGaiApp {
                 })
                 .collect();
             self.tab = ActiveTab::Ask;
+            self.show_home_dashboard = false;
         }
+    }
+
+    fn start_fresh_chat(&mut self, text: String) {
+        self.messages.clear();
+        self.current_session_id = None;
+        self.session_context = None;
+        self.pending_action = None;
+        self.show_home_dashboard = false;
+        let _ = text;
     }
 
     fn poll_events(&mut self) {
@@ -815,15 +831,16 @@ impl ItGaiApp {
                     let _ = self.config.save();
                 }
 
-                if !self.messages.is_empty() && self.tab == ActiveTab::Ask {
+                if self.tab == ActiveTab::Ask && !self.show_home_dashboard {
                     if theme::header_pill(ui, "+ New", false, theme::TEXT_PRIMARY, theme::BG_CARD)
-                        .on_hover_text("New task (Ctrl+N)")
+                        .on_hover_text("Start a new chat on Home (Ctrl+N)")
                         .clicked()
                     {
                         self.messages.clear();
                         self.current_session_id = None;
                         self.session_context = None;
                         self.pending_action = None;
+                        self.show_home_dashboard = true;
                         self.focus_command_bar = true;
                     }
                 }
@@ -835,8 +852,13 @@ impl ItGaiApp {
         // Row 2: Clean flat underline nav bar
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
+            let home_label = if !self.messages.is_empty() && !self.show_home_dashboard {
+                "← Home".to_string()
+            } else {
+                "Home".to_string()
+            };
             let tabs = [
-                (ActiveTab::Ask, "Home".to_string()),
+                (ActiveTab::Ask, home_label),
                 (
                     ActiveTab::Logs,
                     if self.command_logs.is_empty() {
@@ -857,24 +879,32 @@ impl ItGaiApp {
                 (ActiveTab::Settings, "Settings".to_string()),
             ];
             for (t, label) in tabs {
-                if theme::nav_tab(ui, &label, self.tab == t).clicked() {
-                    self.tab = t;
-                    match t {
-                        ActiveTab::Memory => self.reload_memories(),
-                        ActiveTab::Logs => {
-                            self.reload_logs();
-                            if self.logs_subtab == LogsSubTab::ShellHistory {
-                                self.reload_shell_history();
+                let is_sel = self.tab == t;
+                if theme::nav_tab(ui, &label, is_sel).clicked() {
+                    if t == ActiveTab::Ask {
+                        // Clicking Home ALWAYS brings you back to the Home Dashboard (keeping your active chat resumable!)
+                        self.tab = ActiveTab::Ask;
+                        self.show_home_dashboard = true;
+                        self.reload_logs();
+                    } else {
+                        self.tab = t;
+                        match t {
+                            ActiveTab::Memory => self.reload_memories(),
+                            ActiveTab::Logs => {
+                                self.reload_logs();
+                                if self.logs_subtab == LogsSubTab::ShellHistory {
+                                    self.reload_shell_history();
+                                }
                             }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
             }
         });
 
-        // Quiet single-line telemetry only when inside an active investigation (Home shows the Bento Grid)
-        if self.tab == ActiveTab::Ask && !self.messages.is_empty() {
+        // Quiet single-line telemetry only when inside an active investigation
+        if self.tab == ActiveTab::Ask && !self.show_home_dashboard {
             ui.add_space(4.0);
             ui.label(
                 RichText::new(format!(
@@ -1020,6 +1050,10 @@ impl ItGaiApp {
         });
 
         if let Some(prompt) = to_send {
+            if is_home_palette {
+                // Asking from the Home Workbench ALWAYS starts a clean new conversation!
+                self.start_fresh_chat(String::new());
+            }
             self.send_user_message(ctx, prompt);
         }
     }
@@ -1034,9 +1068,10 @@ impl ItGaiApp {
         let mut copy_toast: Option<String> = None;
 
         let panel_w = ui.available_width().max(200.0);
+        let mut resume_active_chat = false;
 
-        if self.messages.is_empty() {
-            // === BEYOND-CHAT HOME WORKBENCH (Raycast Command Bar + CleanMyMac Bento Grid) ===
+        if self.show_home_dashboard || self.messages.is_empty() {
+            // === BEYOND-CHAT HOME WORKBENCH ===
             ScrollArea::vertical()
                 .id_salt("workbench_home_scroll")
                 .auto_shrink([false, false])
@@ -1047,7 +1082,54 @@ impl ItGaiApp {
                     ui.add_space(4.0);
                     self.render_command_bar(ctx, ui, true);
 
-                    ui.add_space(16.0);
+                    // If there's an active open chat, let user jump right back into it in 1 click
+                    if !self.messages.is_empty() {
+                        ui.add_space(10.0);
+                        let last_user_q = self
+                            .messages
+                            .iter()
+                            .find(|m| m.role == ChatRole::User)
+                            .map(|m| m.text.as_str())
+                            .unwrap_or("Active conversation");
+                        egui::Frame::new()
+                            .fill(theme::ACCENT_SOFT)
+                            .stroke(Stroke::new(1.0_f32, theme::ACCENT))
+                            .corner_radius(CornerRadius::same(9))
+                            .inner_margin(Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.set_max_width((panel_w - 110.0).max(120.0));
+                                        ui.label(
+                                            RichText::new(if self.is_thinking {
+                                                "RUNNING IN BACKGROUND"
+                                            } else {
+                                                "CURRENT CHAT"
+                                            })
+                                            .size(10.0)
+                                            .strong()
+                                            .color(theme::ACCENT),
+                                        );
+                                        theme::wrap_label(
+                                            ui,
+                                            RichText::new(last_user_q)
+                                                .size(12.5)
+                                                .color(theme::TEXT_PRIMARY),
+                                        );
+                                    });
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if theme::primary_button(ui, "Resume").clicked() {
+                                                resume_active_chat = true;
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+                    }
+
+                    ui.add_space(14.0);
 
                     // 2x2 Actionable Live Bento Grid
                     let tile_w = ((panel_w - 10.0) / 2.0).max(120.0);
@@ -1541,7 +1623,8 @@ impl ItGaiApp {
                                                 });
 
                                                 ui.add_space(6.0);
-                                                ui.label(
+                                                theme::wrap_label(
+                                                    ui,
                                                     RichText::new(&action.explanation)
                                                         .size(13.0)
                                                         .color(theme::TEXT_SECONDARY),
@@ -1549,7 +1632,8 @@ impl ItGaiApp {
 
                                                 if !action.consequence_plain.trim().is_empty() {
                                                     ui.add_space(6.0);
-                                                    ui.label(
+                                                    theme::wrap_label(
+                                                        ui,
                                                         RichText::new(&action.consequence_plain)
                                                             .size(12.5)
                                                             .strong()
@@ -1665,7 +1749,8 @@ impl ItGaiApp {
                                                 .size(8.5)
                                                 .color(theme::GREEN),
                                         );
-                                        ui.label(
+                                        theme::wrap_label(
+                                            ui,
                                             RichText::new(done_step)
                                                 .size(12.0)
                                                 .color(theme::TEXT_MUTED),
@@ -1674,7 +1759,8 @@ impl ItGaiApp {
                                 }
                                 ui.horizontal(|ui| {
                                     ui.spinner();
-                                    ui.label(
+                                    theme::wrap_label(
+                                        ui,
                                         RichText::new(&self.thinking_label)
                                             .size(12.5)
                                             .color(theme::TEXT_PRIMARY),
@@ -1686,6 +1772,9 @@ impl ItGaiApp {
                 });
         }
 
+        if resume_active_chat {
+            self.show_home_dashboard = false;
+        }
         if let Some(t) = copy_toast {
             self.set_toast(t);
         }
@@ -1707,35 +1796,27 @@ impl ItGaiApp {
             self.cancel_pending_action();
         }
         if let Some(prompt) = quick_prompt {
+            self.start_fresh_chat(String::new());
             self.send_user_message(ctx, prompt);
         }
     }
 
     fn render_logs_tab(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            for (sub, label) in [
+        if theme::segmented_bar(
+            ui,
+            &[
                 (LogsSubTab::Commands, "Commands"),
                 (LogsSubTab::Conversations, "Chats"),
                 (LogsSubTab::ShellHistory, "Your Terminal"),
-            ] {
-                if theme::header_pill(
-                    ui,
-                    label,
-                    self.logs_subtab == sub,
-                    theme::ACCENT,
-                    theme::ACCENT_SOFT,
-                )
-                .clicked()
-                {
-                    self.logs_subtab = sub;
-                    match sub {
-                        LogsSubTab::Commands | LogsSubTab::Conversations => self.reload_logs(),
-                        LogsSubTab::ShellHistory => self.reload_shell_history(),
-                    }
-                }
+            ],
+            &mut self.logs_subtab,
+        ) {
+            match self.logs_subtab {
+                LogsSubTab::Commands | LogsSubTab::Conversations => self.reload_logs(),
+                LogsSubTab::ShellHistory => self.reload_shell_history(),
             }
-        });
-        ui.add_space(8.0);
+        }
+        ui.add_space(10.0);
 
         match self.logs_subtab {
             LogsSubTab::Commands => self.render_command_log_subtab(ctx, ui),
@@ -1865,6 +1946,7 @@ impl ItGaiApp {
         ui.add_space(8.0);
 
         let mut undo_clicked_id: Option<i64> = None;
+        let mut copy_toast: Option<String> = None;
 
         let log_w = ui.available_width().max(200.0);
         ScrollArea::vertical()
@@ -1882,8 +1964,10 @@ impl ItGaiApp {
                     );
                 } else {
                     for entry in &self.command_logs {
+                        let inner_w = (log_w - 28.0).max(140.0);
                         theme::card_frame(theme::BG_CARD).show(ui, |ui| {
-                            ui.set_width(ui.available_width());
+                            ui.set_min_width(inner_w);
+                            ui.set_max_width(inner_w);
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(
                                     RichText::new(format!("#{}", entry.id))
@@ -1917,9 +2001,8 @@ impl ItGaiApp {
                                     theme::badge(
                                         ui,
                                         &format!(
-                                            "{} file{} backed up",
-                                            entry.backups.len(),
-                                            if entry.backups.len() == 1 { "" } else { "s" }
+                                            "{} backed up",
+                                            entry.backups.len()
                                         ),
                                         theme::GREEN,
                                         theme::GREEN_SOFT,
@@ -1940,50 +2023,40 @@ impl ItGaiApp {
                                                 entry.reversibility != "irreversible"
                                                     && (!entry.undo_command.trim().is_empty()
                                                         || !entry.backups.is_empty());
-                                            if ui
-                                                .add_enabled(
-                                                    can_undo,
-                                                    egui::Button::new(
-                                                        RichText::new(if can_undo {
-                                                            "Undo"
-                                                        } else {
-                                                            "Irreversible"
-                                                        })
-                                                        .size(11.5),
-                                                    ),
-                                                )
-                                                .clicked()
-                                            {
-                                                undo_clicked_id = Some(entry.id);
+                                            if can_undo {
+                                                if theme::ghost_button(ui, "Undo").clicked() {
+                                                    undo_clicked_id = Some(entry.id);
+                                                }
+                                            } else {
+                                                theme::badge(
+                                                    ui,
+                                                    "IRREVERSIBLE",
+                                                    theme::RED,
+                                                    theme::RED_SOFT,
+                                                );
                                             }
                                         },
                                     );
                                 }
                             });
 
-                            ui.add_space(4.0);
-                            ui.label(
+                            ui.add_space(6.0);
+                            theme::wrap_label(
+                                ui,
                                 RichText::new(&entry.reason)
                                     .size(13.0)
                                     .color(theme::TEXT_PRIMARY),
                             );
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(format!("$ {}", entry.command))
-                                        .monospace()
-                                        .size(11.5)
-                                        .color(theme::ACCENT),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui.small_button("Copy").clicked() {
-                                            ui.ctx().copy_text(entry.command.clone());
-                                        }
-                                    },
-                                );
-                            });
+                            ui.add_space(5.0);
+                            theme::command_box(
+                                ui,
+                                &format!("log_cmd_{}", entry.id),
+                                &entry.command,
+                                false,
+                                &mut copy_toast,
+                            );
 
+                            ui.add_space(4.0);
                             egui::CollapsingHeader::new(
                                 RichText::new(format!("Output (exit {})", entry.exit_code))
                                     .size(11.5)
@@ -1992,11 +2065,12 @@ impl ItGaiApp {
                             .id_salt(format!("log_out_{}", entry.id))
                             .show(ui, |ui| {
                                 egui::Frame::new()
-                                    .fill(theme::BG_INPUT)
+                                    .fill(theme::BG_TERMINAL)
                                     .corner_radius(CornerRadius::same(6))
                                     .inner_margin(Margin::same(8))
                                     .show(ui, |ui| {
-                                        ui.label(
+                                        theme::wrap_label(
+                                            ui,
                                             RichText::new(&entry.output)
                                                 .monospace()
                                                 .size(11.0)
@@ -2010,6 +2084,9 @@ impl ItGaiApp {
                 }
             });
 
+        if let Some(t) = copy_toast {
+            self.set_toast(t);
+        }
         if let Some(id) = undo_clicked_id {
             self.request_undo_step(id);
         }
@@ -2018,11 +2095,14 @@ impl ItGaiApp {
     fn render_conversations_subtab(&mut self, ui: &mut egui::Ui) {
         let mut open_id: Option<i64> = None;
         let mut delete_id: Option<i64> = None;
+        let conv_w = ui.available_width().max(200.0);
 
         ScrollArea::vertical()
             .id_salt("conv_log_scroll")
+            .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.set_width(ui.available_width());
+                ui.set_width(conv_w);
+                ui.set_max_width(conv_w);
                 if self.conversations.is_empty() {
                     ui.add_space(20.0);
                     ui.label(
@@ -2032,39 +2112,41 @@ impl ItGaiApp {
                     );
                 } else {
                     for c in &self.conversations {
+                        let inner_w = (conv_w - 28.0).max(140.0);
                         theme::card_frame(theme::BG_CARD).show(ui, |ui| {
-                            ui.set_width(ui.available_width());
+                            ui.set_min_width(inner_w);
+                            ui.set_max_width(inner_w);
                             ui.horizontal(|ui| {
-                                ui.vertical(|ui| {
-                                    ui.label(
-                                        RichText::new(&c.title)
-                                            .strong()
-                                            .size(13.5)
-                                            .color(theme::TEXT_PRIMARY),
-                                    );
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{} · {} msg{}",
-                                            c.updated_at,
-                                            c.message_count,
-                                            if c.message_count == 1 { "" } else { "s" }
-                                        ))
-                                        .size(11.5)
-                                        .color(theme::TEXT_MUTED),
-                                    );
-                                });
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} · {} msg{}",
+                                        c.updated_at,
+                                        c.message_count,
+                                        if c.message_count == 1 { "" } else { "s" }
+                                    ))
+                                    .size(11.0)
+                                    .color(theme::TEXT_MUTED),
+                                );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if ui.small_button("Delete").clicked() {
+                                        if theme::danger_ghost_button(ui, "Delete").clicked() {
                                             delete_id = Some(c.id);
                                         }
-                                        if ui.button("Open").clicked() {
+                                        if theme::ghost_button(ui, "Open").clicked() {
                                             open_id = Some(c.id);
                                         }
                                     },
                                 );
                             });
+                            ui.add_space(3.0);
+                            theme::wrap_label(
+                                ui,
+                                RichText::new(&c.title)
+                                    .strong()
+                                    .size(13.5)
+                                    .color(theme::TEXT_PRIMARY),
+                            );
                         });
                         ui.add_space(6.0);
                     }
@@ -2085,31 +2167,27 @@ impl ItGaiApp {
     }
 
     fn render_shell_history_subtab(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
-            for (days, label) in [(1, "1d"), (3, "3d"), (7, "7d"), (30, "30d"), (0, "All")] {
-                if theme::header_pill(
-                    ui,
-                    label,
-                    self.config.shell_history_days == days,
-                    theme::ACCENT,
-                    theme::ACCENT_SOFT,
-                )
-                .clicked()
-                {
-                    self.config.shell_history_days = days;
-                    let _ = self.config.save();
-                    self.reload_shell_history();
-                }
+        ui.horizontal(|ui| {
+            let mut days = self.config.shell_history_days;
+            if theme::segmented_bar(
+                ui,
+                &[(1, "1d"), (3, "3d"), (7, "7d"), (30, "30d"), (0, "All")],
+                &mut days,
+            ) {
+                self.config.shell_history_days = days;
+                let _ = self.config.save();
+                self.reload_shell_history();
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("Refresh").clicked() {
+                if theme::ghost_button(ui, "Refresh").clicked() {
                     self.reload_shell_history();
                 }
             });
         });
 
         ui.add_space(4.0);
-        ui.label(
+        theme::wrap_label(
+            ui,
             RichText::new(&self.shell_history.note)
                 .size(11.5)
                 .color(theme::TEXT_MUTED),
@@ -2130,6 +2208,7 @@ impl ItGaiApp {
 
         let filter = self.shell_search.trim().to_lowercase();
         let sh_w = ui.available_width().max(200.0);
+        let card_inner_w = (sh_w - 24.0).max(140.0);
         ScrollArea::vertical()
             .id_salt("shell_hist_scroll")
             .auto_shrink([false, false])
@@ -2144,10 +2223,12 @@ impl ItGaiApp {
                     shown += 1;
                     egui::Frame::new()
                         .fill(theme::BG_CARD)
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::symmetric(10, 7))
+                        .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                        .corner_radius(CornerRadius::same(9))
+                        .inner_margin(Margin::symmetric(12, 8))
                         .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
+                            ui.set_min_width(card_inner_w);
+                            ui.set_max_width(card_inner_w);
                             ui.horizontal(|ui| {
                                 theme::badge(
                                     ui,
@@ -2161,15 +2242,16 @@ impl ItGaiApp {
                                         .color(theme::TEXT_MUTED),
                                 );
                             });
-                            ui.add_space(2.0);
-                            ui.label(
+                            ui.add_space(4.0);
+                            theme::wrap_label(
+                                ui,
                                 RichText::new(&entry.command)
                                     .monospace()
                                     .size(12.0)
                                     .color(theme::TEXT_PRIMARY),
                             );
                         });
-                    ui.add_space(4.0);
+                    ui.add_space(5.0);
                     if shown >= 150 {
                         break;
                     }
@@ -2185,324 +2267,467 @@ impl ItGaiApp {
     }
 
     fn render_memory_tab(&mut self, ui: &mut egui::Ui) {
-        ScrollArea::vertical().id_salt("memory_scroll").show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        let mem_w = ui.available_width().max(200.0);
+        ScrollArea::vertical()
+            .id_salt("memory_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_width(mem_w);
+                ui.set_max_width(mem_w);
 
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Machine Memory").size(15.0).strong());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("memory.md").clicked() {
-                        let p = self.memory_store.markdown_path().to_string_lossy().to_string();
-                        let _ = open_path_in_file_manager(&p);
-                    }
-                    if ui
-                        .button(if self.show_add_memory { "Close" } else { "+ Add" })
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Machine Memory").size(15.5).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::primary_button(
+                            ui,
+                            if self.show_add_memory { "Close" } else { "+ Add" },
+                        )
                         .clicked()
-                    {
-                        self.show_add_memory = !self.show_add_memory;
-                    }
-                });
-            });
-            ui.add_space(8.0);
-
-            if self.show_add_memory {
-                theme::card_frame(theme::BG_SURFACE).show(ui, |ui| {
-                    for (id, hint, field) in [
-                        ("mem_title", "Title (e.g. Mic muted after sleep)", &mut self.new_mem_title),
-                        ("mem_symp", "Symptom", &mut self.new_mem_symptom),
-                        ("mem_cause", "Root cause", &mut self.new_mem_root_cause),
-                        ("mem_sol", "Fix applied", &mut self.new_mem_solution),
-                        ("mem_undo", "How to undo", &mut self.new_mem_revert),
-                        ("mem_tags", "Tags", &mut self.new_mem_tags),
-                    ] {
-                        theme::input_frame().show(ui, |ui| {
-                            theme::clean_text_edit(ui, id, field, hint, None, false);
-                        });
-                        ui.add_space(4.0);
-                    }
-                    ui.horizontal(|ui| {
-                        for cat in ["fix", "workaround", "setting", "quirk", "note"] {
-                            ui.selectable_value(&mut self.new_mem_category, cat.to_string(), cat);
+                        {
+                            self.show_add_memory = !self.show_add_memory;
+                        }
+                        if theme::ghost_button(ui, "Open memory.md").clicked() {
+                            let p = self
+                                .memory_store
+                                .markdown_path()
+                                .to_string_lossy()
+                                .to_string();
+                            let _ = open_path_in_file_manager(&p);
                         }
                     });
-                    ui.add_space(6.0);
-                    let save = egui::Button::new(RichText::new("Save").color(Color32::WHITE).strong())
-                        .fill(theme::ACCENT);
-                    if ui.add(save).clicked() && !self.new_mem_title.trim().is_empty() {
-                        let entry = NewMemoryEntry {
-                            category: self.new_mem_category.clone(),
-                            title: std::mem::take(&mut self.new_mem_title),
-                            symptom: std::mem::take(&mut self.new_mem_symptom),
-                            root_cause: std::mem::take(&mut self.new_mem_root_cause),
-                            solution: std::mem::take(&mut self.new_mem_solution),
-                            revert_hint: std::mem::take(&mut self.new_mem_revert),
-                            tags: std::mem::take(&mut self.new_mem_tags),
-                        };
-                        if self.memory_store.add(entry).is_ok() {
-                            self.show_add_memory = false;
-                            self.reload_memories();
-                            self.set_toast("Saved");
-                        }
-                    }
                 });
                 ui.add_space(8.0);
-            }
 
-            theme::input_frame().show(ui, |ui| {
-                if theme::clean_text_edit(
-                    ui,
-                    "mem_search_input",
-                    &mut self.memory_search,
-                    "Search saved fixes…",
-                    None,
-                    false,
-                )
-                .changed()
-                {
-                    self.reload_memories();
-                }
-            });
-            ui.add_space(8.0);
-
-            if self.memories.is_empty() {
-                ui.label(
-                    RichText::new("No saved fixes yet.")
-                        .size(13.0)
-                        .color(theme::TEXT_MUTED),
-                );
-            } else {
-                let mut delete_id: Option<i64> = None;
-                for m in &self.memories {
-                    theme::card_frame(theme::BG_CARD).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(&m.title).strong().size(13.5));
-                            theme::badge(ui, &m.category, theme::ACCENT, theme::ACCENT_SOFT);
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui.small_button("Delete").clicked() {
-                                        delete_id = Some(m.id);
-                                    }
-                                },
-                            );
-                        });
-                        if !m.solution.is_empty() {
-                            ui.add_space(3.0);
-                            ui.label(
-                                RichText::new(&m.solution)
-                                    .size(12.5)
-                                    .color(theme::TEXT_SECONDARY),
-                            );
+                if self.show_add_memory {
+                    let inner_w = (mem_w - 28.0).max(140.0);
+                    theme::card_frame(theme::BG_SURFACE).show(ui, |ui| {
+                        ui.set_min_width(inner_w);
+                        ui.set_max_width(inner_w);
+                        for (id, hint, field) in [
+                            ("mem_title", "Title (e.g. Mic muted after sleep)", &mut self.new_mem_title),
+                            ("mem_symp", "Symptom", &mut self.new_mem_symptom),
+                            ("mem_cause", "Root cause", &mut self.new_mem_root_cause),
+                            ("mem_sol", "Fix applied", &mut self.new_mem_solution),
+                            ("mem_undo", "How to undo", &mut self.new_mem_revert),
+                            ("mem_tags", "Tags", &mut self.new_mem_tags),
+                        ] {
+                            theme::input_frame().show(ui, |ui| {
+                                theme::clean_text_edit(ui, id, field, hint, None, false);
+                            });
+                            ui.add_space(4.0);
                         }
-                        if !m.revert_hint.is_empty() {
-                            ui.label(
-                                RichText::new(format!("Undo: {}", m.revert_hint))
-                                    .size(11.5)
-                                    .color(theme::AMBER),
-                            );
+                        ui.horizontal_wrapped(|ui| {
+                            for cat in ["fix", "workaround", "setting", "quirk", "note"] {
+                                ui.selectable_value(&mut self.new_mem_category, cat.to_string(), cat);
+                            }
+                        });
+                        ui.add_space(6.0);
+                        if theme::primary_button(ui, "Save Note").clicked()
+                            && !self.new_mem_title.trim().is_empty()
+                        {
+                            let entry = NewMemoryEntry {
+                                category: self.new_mem_category.clone(),
+                                title: std::mem::take(&mut self.new_mem_title),
+                                symptom: std::mem::take(&mut self.new_mem_symptom),
+                                root_cause: std::mem::take(&mut self.new_mem_root_cause),
+                                solution: std::mem::take(&mut self.new_mem_solution),
+                                revert_hint: std::mem::take(&mut self.new_mem_revert),
+                                tags: std::mem::take(&mut self.new_mem_tags),
+                            };
+                            if self.memory_store.add(entry).is_ok() {
+                                self.show_add_memory = false;
+                                self.reload_memories();
+                                self.set_toast("Saved");
+                            }
                         }
                     });
-                    ui.add_space(6.0);
+                    ui.add_space(8.0);
                 }
-                if let Some(id) = delete_id {
-                    let _ = self.memory_store.delete(id);
-                    self.reload_memories();
-                }
-            }
 
-            ui.add_space(16.0);
-            ui.label(RichText::new("Cheat Sheet").size(14.5).strong());
-            ui.add_space(4.0);
-            theme::input_frame().show(ui, |ui| {
-                theme::clean_text_edit(
-                    ui,
-                    "cheat_sheet_input",
-                    &mut self.config.team_cheat_sheet,
-                    "VPN, printer, custom setups…",
-                    Some(3),
-                    false,
-                );
+                theme::input_frame().show(ui, |ui| {
+                    if theme::clean_text_edit(
+                        ui,
+                        "mem_search_input",
+                        &mut self.memory_search,
+                        "Search saved fixes…",
+                        None,
+                        false,
+                    )
+                    .changed()
+                    {
+                        self.reload_memories();
+                    }
+                });
+                ui.add_space(10.0);
+
+                if self.memories.is_empty() {
+                    ui.label(
+                        RichText::new("No saved fixes yet.")
+                            .size(13.0)
+                            .color(theme::TEXT_MUTED),
+                    );
+                } else {
+                    let mut delete_id: Option<i64> = None;
+                    for m in &self.memories {
+                        let inner_w = (mem_w - 28.0).max(140.0);
+                        theme::card_frame(theme::BG_CARD).show(ui, |ui| {
+                            ui.set_min_width(inner_w);
+                            ui.set_max_width(inner_w);
+                            // Clean meta top row: category + date on left, red Delete ghost on right
+                            ui.horizontal(|ui| {
+                                theme::badge(ui, &m.category, theme::ACCENT, theme::ACCENT_SOFT);
+                                ui.label(
+                                    RichText::new(&m.created_at)
+                                        .size(11.0)
+                                        .color(theme::TEXT_MUTED),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if theme::danger_ghost_button(ui, "Delete").clicked() {
+                                            delete_id = Some(m.id);
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add_space(5.0);
+                            // Title gets full width & clean wrapping (never collides with Delete!)
+                            theme::wrap_label(
+                                ui,
+                                RichText::new(&m.title)
+                                    .strong()
+                                    .size(13.8)
+                                    .color(theme::TEXT_PRIMARY),
+                            );
+                            if !m.solution.is_empty() {
+                                ui.add_space(4.0);
+                                theme::wrap_label(
+                                    ui,
+                                    RichText::new(&m.solution)
+                                        .size(12.5)
+                                        .color(theme::TEXT_SECONDARY),
+                                );
+                            }
+                            if !m.revert_hint.is_empty() {
+                                ui.add_space(4.0);
+                                theme::wrap_label(
+                                    ui,
+                                    RichText::new(format!("Undo: {}", m.revert_hint))
+                                        .size(11.5)
+                                        .color(theme::AMBER),
+                                );
+                            }
+                        });
+                        ui.add_space(8.0);
+                    }
+                    if let Some(id) = delete_id {
+                        let _ = self.memory_store.delete(id);
+                        self.reload_memories();
+                    }
+                }
+
+                ui.add_space(14.0);
+                ui.label(RichText::new("Personal / Team Cheat Sheet").size(14.5).strong());
+                ui.add_space(4.0);
+                theme::input_frame().show(ui, |ui| {
+                    theme::clean_text_edit(
+                        ui,
+                        "cheat_sheet_input",
+                        &mut self.config.team_cheat_sheet,
+                        "VPN, printer, custom setups…",
+                        Some(3),
+                        false,
+                    );
+                });
+                ui.add_space(6.0);
+                if theme::primary_button(ui, "Save Cheat Sheet").clicked()
+                    && self.config.save().is_ok()
+                {
+                    self.session_context = None;
+                    self.set_toast("Saved");
+                }
             });
-            ui.add_space(6.0);
-            if ui.button("Save Cheat Sheet").clicked() && self.config.save().is_ok() {
-                self.session_context = None;
-                self.set_toast("Saved");
-            }
-        });
     }
 
     fn render_mypc_tab(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        ScrollArea::vertical().id_salt("mypc_scroll").show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        let pc_w = ui.available_width().max(200.0);
+        ScrollArea::vertical()
+            .id_salt("mypc_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_width(pc_w);
+                ui.set_max_width(pc_w);
 
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("My PC").size(15.0).strong());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Refresh").clicked() {
-                        let tx = self.tx.clone();
-                        let repaint_ctx = ctx.clone();
-                        thread::spawn(move || {
-                            let fresh = MachineProfile::collect();
-                            let _ = fresh.save();
-                            let _ = tx.send(WorkerEvent::ProfileRefreshed(fresh));
-                            repaint_ctx.request_repaint();
-                        });
-                    }
-                    if ui
-                        .button("Copy Report")
-                        .on_hover_text("Copy a redacted system & recent-log diagnostic bundle")
-                        .clicked()
-                    {
-                        let raw = format!(
-                            "# IT gAI Diagnostic Bundle\n\n## Machine Profile\n{}\n## Live Health\nCPU {:.0}% | RAM {:.1}/{:.1} GB ({:.0}%) | Disk {:.1} GB free ({:.0}% used) | GPU: {}\n\n## Recent IT gAI Commands\n{}\n",
-                            self.profile.to_prompt_context(),
-                            self.pulse.cpu_pct,
-                            self.pulse.ram_used_gb,
-                            self.pulse.ram_total_gb,
-                            self.pulse.ram_pct,
-                            self.pulse.disk_free_gb,
-                            self.pulse.disk_used_pct,
-                            self.pulse.gpu_summary,
-                            self.audit_store.recent_actions_prompt_context(10)
-                        );
-                        let (clean, _) = redact_secrets(&raw);
-                        ctx.copy_text(clean);
-                        self.set_toast("Copied redacted system report");
-                    }
-                });
-            });
-            ui.add_space(8.0);
-
-            theme::card_frame(theme::BG_CARD).show(ui, |ui| {
-                ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!("{} {}", self.profile.os_name, self.profile.os_version))
-                            .strong()
-                            .size(13.5),
+                    ui.label(RichText::new("My PC").size(15.5).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::ghost_button(ui, "Refresh").clicked() {
+                            let tx = self.tx.clone();
+                            let repaint_ctx = ctx.clone();
+                            thread::spawn(move || {
+                                let fresh = MachineProfile::collect();
+                                let _ = fresh.save();
+                                let _ = tx.send(WorkerEvent::ProfileRefreshed(fresh));
+                                repaint_ctx.request_repaint();
+                            });
+                        }
+                        if theme::ghost_button(ui, "Copy Report")
+                            .on_hover_text("Copy a redacted diagnostic bundle")
+                            .clicked()
+                        {
+                            let raw = format!(
+                                "# IT gAI Diagnostic Bundle\n\n## Machine Profile\n{}\n## Live Health\nCPU {:.0}% | RAM {:.1}/{:.1} GB ({:.0}%) | Disk {:.1} GB free ({:.0}% used) | GPU: {}\n\n## Recent IT gAI Commands\n{}\n",
+                                self.profile.to_prompt_context(),
+                                self.pulse.cpu_pct,
+                                self.pulse.ram_used_gb,
+                                self.pulse.ram_total_gb,
+                                self.pulse.ram_pct,
+                                self.pulse.disk_free_gb,
+                                self.pulse.disk_used_pct,
+                                self.pulse.gpu_summary,
+                                self.audit_store.recent_actions_prompt_context(10)
+                            );
+                            let (clean, _) = redact_secrets(&raw);
+                            ctx.copy_text(clean);
+                            self.set_toast("Copied system report");
+                        }
+                    });
+                });
+                ui.add_space(10.0);
+
+                let inner_w = (pc_w - 28.0).max(140.0);
+
+                // 1. Clean OS Header Card
+                theme::card_frame(theme::BG_CARD).show(ui, |ui| {
+                    ui.set_min_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(&self.profile.os_name)
+                                .strong()
+                                .size(15.0)
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                        if self.profile.is_immutable_os {
+                            theme::badge(ui, "Immutable OS", theme::TEAL, theme::GREEN_SOFT);
+                        }
+                    });
+                    ui.add_space(2.0);
+                    theme::wrap_label(
+                        ui,
+                        RichText::new(format!(
+                            "{} · {} ({})",
+                            self.profile.os_version,
+                            self.profile.desktop_env,
+                            self.profile.display_server
+                        ))
+                        .size(12.0)
+                        .color(theme::TEXT_MUTED),
                     );
-                    if self.profile.is_immutable_os {
-                        theme::badge(ui, "IMMUTABLE", theme::GREEN, theme::GREEN_SOFT);
+                });
+                ui.add_space(10.0);
+
+                // 2. Human-Readable Live Health Gauges (CleanMyMac style!)
+                theme::card_frame(theme::BG_CARD).show(ui, |ui| {
+                    ui.set_min_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    ui.label(RichText::new("Live Health").strong().size(14.0));
+                    ui.add_space(10.0);
+
+                    let (cpu_word, cpu_col) = if self.pulse.cpu_pct > 85.0 {
+                        ("Maxed out", theme::RED)
+                    } else if self.pulse.cpu_pct > 55.0 {
+                        ("Working hard", theme::AMBER)
+                    } else {
+                        ("Relaxed", theme::GREEN)
+                    };
+                    theme::health_gauge(
+                        ui,
+                        "Processor (CPU)",
+                        &format!("{:.0}% · {}", self.pulse.cpu_pct, cpu_word),
+                        &format!("{} ({} threads)", self.profile.cpu_brand, self.profile.cpu_cores),
+                        self.pulse.cpu_pct / 100.0,
+                        cpu_col,
+                    );
+
+                    ui.add_space(12.0);
+
+                    let (ram_word, ram_col) = if self.pulse.ram_pct > 85.0 {
+                        ("Almost full", theme::RED)
+                    } else if self.pulse.ram_pct > 68.0 {
+                        ("Moderate", theme::AMBER)
+                    } else {
+                        ("Plenty free", theme::GREEN)
+                    };
+                    theme::health_gauge(
+                        ui,
+                        "Memory (RAM)",
+                        &format!("{:.0}% · {}", self.pulse.ram_pct, ram_word),
+                        &format!(
+                            "{:.1} GB used out of {:.0} GB",
+                            self.pulse.ram_used_gb, self.profile.total_ram_gb
+                        ),
+                        self.pulse.ram_pct / 100.0,
+                        ram_col,
+                    );
+
+                    if self.pulse.gpu_short != "n/a" {
+                        ui.add_space(12.0);
+                        let gpu_temp: f32 = self
+                            .pulse
+                            .gpu_short
+                            .split('°')
+                            .next()
+                            .and_then(|s| s.split(' ').last())
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(45.0);
+                        let (gpu_word, gpu_col) = if gpu_temp > 82.0 {
+                            ("Hot", theme::RED)
+                        } else if gpu_temp > 68.0 {
+                            ("Warm", theme::AMBER)
+                        } else {
+                            ("Cool", theme::TEAL)
+                        };
+                        theme::health_gauge(
+                            ui,
+                            "Graphics (GPU)",
+                            &format!("{} · {}", self.pulse.gpu_short, gpu_word),
+                            &self.pulse.gpu_summary,
+                            (gpu_temp / 95.0).clamp(0.1, 1.0),
+                            gpu_col,
+                        );
                     }
                 });
-                ui.add_space(3.0);
-                ui.label(
-                    RichText::new(format!(
-                        "Kernel {} · {} · {}",
-                        self.profile.kernel, self.profile.desktop_env, self.profile.display_server
-                    ))
-                    .size(12.0)
-                    .color(theme::TEXT_SECONDARY),
-                );
-            });
-            ui.add_space(8.0);
+                ui.add_space(10.0);
 
-            theme::card_frame(theme::BG_CARD).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(RichText::new("Hardware & Live Health").strong().size(13.5));
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(format!(
-                        "CPU: {} ({} cores) · {:.0}%",
-                        self.profile.cpu_brand, self.profile.cpu_cores, self.pulse.cpu_pct
-                    ))
-                    .size(12.5),
-                );
-                ui.label(
-                    RichText::new(format!(
-                        "RAM: {:.1} / {:.1} GB ({:.0}%)",
-                        self.pulse.ram_used_gb, self.profile.total_ram_gb, self.pulse.ram_pct
-                    ))
-                    .size(12.5),
-                );
-                ui.label(
-                    RichText::new(format!("GPU: {}", self.pulse.gpu_summary))
-                        .size(12.5)
-                        .color(theme::ACCENT),
-                );
-                ui.label(
-                    RichText::new(format!(
-                        "Audio: {}  ·  Net: {}",
-                        self.profile.audio_stack, self.profile.network_stack
-                    ))
-                    .size(12.0)
-                    .color(theme::TEXT_SECONDARY),
-                );
-            });
-            ui.add_space(8.0);
-
-            if !self.profile.disks.is_empty() {
-                theme::card_frame(theme::BG_CARD).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(RichText::new("Storage").strong().size(13.5));
-                    for d in &self.profile.disks {
-                        ui.add_space(5.0);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(&d.mount).strong().size(12.5));
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{:.0} GB free / {:.0} GB",
-                                            d.free_gb, d.total_gb
-                                        ))
-                                        .size(11.5)
-                                        .color(theme::TEXT_SECONDARY),
-                                    );
-                                },
-                            );
-                        });
-                        let bar = egui::ProgressBar::new((d.used_pct / 100.0).clamp(0.0, 1.0))
-                            .desired_height(5.0)
-                            .fill(if d.used_pct > 85.0 {
+                // 3. Clean Human-Labeled Storage (deduplicated!)
+                let clean_disks = deduplicated_disks(&self.profile.disks);
+                if !clean_disks.is_empty() {
+                    theme::card_frame(theme::BG_CARD).show(ui, |ui| {
+                        ui.set_min_width(inner_w);
+                        ui.set_max_width(inner_w);
+                        ui.label(RichText::new("Storage").strong().size(14.0));
+                        for (idx, d) in clean_disks.iter().enumerate() {
+                            ui.add_space(if idx == 0 { 10.0 } else { 12.0 });
+                            let col = if d.used_pct > 88.0 {
                                 theme::RED
-                            } else if d.used_pct > 70.0 {
+                            } else if d.used_pct > 75.0 {
                                 theme::AMBER
                             } else {
                                 theme::ACCENT
-                            });
-                        ui.add(bar);
-                    }
-                });
-                ui.add_space(8.0);
-            }
+                            };
+                            theme::health_gauge(
+                                ui,
+                                &friendly_drive_name(&d.mount),
+                                &format!("{:.0} GB free", d.free_gb),
+                                &format!(
+                                    "{:.0}% full ({:.0} GB total) · {}",
+                                    d.used_pct, d.total_gb, d.mount
+                                ),
+                                d.used_pct / 100.0,
+                                col,
+                            );
+                        }
+                    });
+                    ui.add_space(10.0);
+                }
 
-            theme::card_frame(theme::BG_CARD).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(RichText::new("Installed Tools").strong().size(13.5));
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    for pm in &self.profile.package_managers {
-                        theme::badge(ui, pm, theme::TEXT_SECONDARY, theme::BG_SURFACE);
-                    }
+                // 4. Collapsible Technical Specs & Tools (no clutter for non-technical users!)
+                theme::card_frame(theme::BG_SURFACE).show(ui, |ui| {
+                    ui.set_min_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    egui::CollapsingHeader::new(
+                        RichText::new("Technical Details & Installed Tools")
+                            .size(13.0)
+                            .strong()
+                            .color(theme::TEXT_SECONDARY),
+                    )
+                    .id_salt("mypc_tech_specs")
+                    .show(ui, |ui| {
+                        ui.add_space(4.0);
+                        theme::wrap_label(
+                            ui,
+                            RichText::new(format!("Kernel: {}", self.profile.kernel))
+                                .size(12.0)
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                        theme::wrap_label(
+                            ui,
+                            RichText::new(format!("Audio: {}", self.profile.audio_stack))
+                                .size(12.0)
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                        theme::wrap_label(
+                            ui,
+                            RichText::new(format!("Network: {}", self.profile.network_stack))
+                                .size(12.0)
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                        if !self.profile.gpus.is_empty() {
+                            theme::wrap_label(
+                                ui,
+                                RichText::new(format!("GPUs: {}", self.profile.gpus.join(" + ")))
+                                    .size(12.0)
+                                    .color(theme::TEXT_SECONDARY),
+                            );
+                        }
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                            for pm in &self.profile.package_managers {
+                                theme::badge(ui, pm, theme::TEXT_SECONDARY, theme::BG_CARD);
+                            }
+                        });
+                    });
                 });
             });
-        });
     }
 
     fn render_settings_tab(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let set_w = ui.available_width().max(220.0);
+        let inner_w = (set_w - 28.0).max(160.0);
+
         ScrollArea::vertical()
             .id_salt("settings_scroll")
+            .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.set_width(ui.available_width());
+                ui.set_width(set_w);
+                ui.set_max_width(set_w);
 
-                // 1. Saved Models List
+                // 1. AI Models (Saved list + clean toggleable Add form)
                 theme::card_frame(theme::BG_CARD).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(
-                        RichText::new(format!("Saved Models ({})", self.config.models.len()))
-                            .strong()
-                            .size(13.5),
-                    );
-                    ui.add_space(6.0);
+                    ui.set_min_width(inner_w);
+                    ui.set_max_width(inner_w);
+
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("AI Models ({})", self.config.models.len()))
+                                .strong()
+                                .size(14.5)
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if !self.config.models.is_empty() {
+                                if self.show_add_model_form {
+                                    if theme::ghost_button(ui, "Close").clicked() {
+                                        self.show_add_model_form = false;
+                                    }
+                                } else if theme::primary_button(ui, "+ Add Model").clicked() {
+                                    self.show_add_model_form = true;
+                                }
+                            }
+                        });
+                    });
+                    ui.add_space(8.0);
 
                     if self.config.models.is_empty() {
-                        ui.label(
-                            RichText::new("No models added yet — add an API key or local model below.")
-                                .size(12.0)
-                                .color(theme::TEXT_MUTED),
+                        theme::wrap_label(
+                            ui,
+                            RichText::new(
+                                "Connect an API key (Claude, Gemini, OpenAI, OpenRouter) or a local Ollama / LM Studio model below.",
+                            )
+                            .size(12.0)
+                            .color(theme::TEXT_MUTED),
                         );
                     } else {
                         let mut remove_id: Option<String> = None;
@@ -2511,53 +2736,51 @@ impl ItGaiApp {
                         let mut close_edit = false;
 
                         let snapshot = self.config.models.clone();
+                        let row_inner_w = (inner_w - 24.0).max(140.0);
                         for m in &snapshot {
                             let is_editing = self.editing_model_id.as_deref() == Some(m.id.as_str());
                             egui::Frame::new()
                                 .fill(theme::BG_SURFACE)
-                                .corner_radius(CornerRadius::same(8))
-                                .inner_margin(Margin::symmetric(10, 8))
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if is_editing {
+                                        theme::ACCENT
+                                    } else {
+                                        theme::BORDER_SUBTLE
+                                    },
+                                ))
+                                .corner_radius(CornerRadius::same(9))
+                                .inner_margin(Margin::symmetric(12, 9))
                                 .show(ui, |ui| {
+                                    ui.set_min_width(row_inner_w);
+                                    ui.set_max_width(row_inner_w);
+
                                     ui.horizontal(|ui| {
-                                        ui.vertical(|ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.label(
-                                                    RichText::new(&m.name)
-                                                        .strong()
-                                                        .size(13.0)
-                                                        .color(theme::TEXT_PRIMARY),
-                                                );
-                                                theme::badge(
-                                                    ui,
-                                                    m.provider.label(),
-                                                    theme::ACCENT,
-                                                    theme::ACCENT_SOFT,
-                                                );
-                                            });
-                                            let detail = if m.is_local() {
-                                                format!("{} · {}", m.model_name, m.base_url)
-                                            } else {
-                                                m.model_name.clone()
-                                            };
-                                            ui.label(
-                                                RichText::new(detail)
-                                                    .size(11.5)
-                                                    .color(theme::TEXT_MUTED),
-                                            );
-                                        });
+                                        ui.label(
+                                            RichText::new(&m.name)
+                                                .strong()
+                                                .size(13.5)
+                                                .color(theme::TEXT_PRIMARY),
+                                        );
+                                        theme::badge(
+                                            ui,
+                                            m.provider.label(),
+                                            theme::ACCENT,
+                                            theme::ACCENT_SOFT,
+                                        );
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
-                                                if ui.small_button("Remove").clicked() {
+                                                if theme::danger_ghost_button(ui, "Remove")
+                                                    .clicked()
+                                                {
                                                     remove_id = Some(m.id.clone());
                                                 }
-                                                if ui
-                                                    .small_button(if is_editing {
-                                                        "Close"
-                                                    } else {
-                                                        "Edit"
-                                                    })
-                                                    .clicked()
+                                                if theme::ghost_button(
+                                                    ui,
+                                                    if is_editing { "Cancel" } else { "Edit" },
+                                                )
+                                                .clicked()
                                                 {
                                                     if is_editing {
                                                         close_edit = true;
@@ -2568,9 +2791,22 @@ impl ItGaiApp {
                                             },
                                         );
                                     });
+                                    ui.add_space(2.0);
+                                    let detail = if m.is_local() {
+                                        format!("{} · {}", m.model_name, m.base_url)
+                                    } else {
+                                        m.model_name.clone()
+                                    };
+                                    theme::wrap_label(
+                                        ui,
+                                        RichText::new(detail)
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(theme::TEXT_MUTED),
+                                    );
 
                                     if is_editing {
-                                        ui.add_space(6.0);
+                                        ui.add_space(8.0);
                                         theme::input_frame().show(ui, |ui| {
                                             theme::clean_text_edit(
                                                 ui,
@@ -2596,7 +2832,7 @@ impl ItGaiApp {
                                         }
                                         ui.add_space(5.0);
                                         ui.horizontal(|ui| {
-                                            let w = (ui.available_width() - 62.0).max(120.0);
+                                            let w = (ui.available_width() - 72.0).max(120.0);
                                             theme::input_frame().show(ui, |ui| {
                                                 ui.set_width(w - 24.0);
                                                 theme::clean_text_edit(
@@ -2608,13 +2844,7 @@ impl ItGaiApp {
                                                     false,
                                                 );
                                             });
-                                            let save = egui::Button::new(
-                                                RichText::new("Save")
-                                                    .color(Color32::WHITE)
-                                                    .strong(),
-                                            )
-                                            .fill(theme::ACCENT);
-                                            if ui.add(save).clicked()
+                                            if theme::primary_button(ui, "Save").clicked()
                                                 && !self.editing_model_draft.trim().is_empty()
                                             {
                                                 apply_edit = Some((
@@ -2642,17 +2872,19 @@ impl ItGaiApp {
                                                 8,
                                             );
                                             if total_matches > matches.len() {
-                                                ui.label(
+                                                theme::wrap_label(
+                                                    ui,
                                                     RichText::new(format!(
                                                         "Showing {} of {} models — type above to filter",
                                                         matches.len(),
                                                         total_matches
                                                     ))
-                                                    .size(10.8)
+                                                    .size(11.0)
                                                     .color(theme::TEXT_MUTED),
                                                 );
                                             }
                                             ui.horizontal_wrapped(|ui| {
+                                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                                                 for choice in matches {
                                                     let active =
                                                         choice == self.editing_model_draft.trim();
@@ -2660,7 +2892,7 @@ impl ItGaiApp {
                                                         ui,
                                                         &choice,
                                                         active,
-                                                        theme::GREEN,
+                                                        theme::TEAL,
                                                         theme::GREEN_SOFT,
                                                     )
                                                     .clicked()
@@ -2672,7 +2904,7 @@ impl ItGaiApp {
                                         }
                                     }
                                 });
-                            ui.add_space(4.0);
+                            ui.add_space(6.0);
                         }
 
                         if close_edit {
@@ -2730,357 +2962,405 @@ impl ItGaiApp {
                     }
                 });
 
-                ui.add_space(10.0);
+                // 2. Add Model Form (always visible if no models yet, or toggled via "+ Add Model")
+                if self.show_add_model_form || self.config.models.is_empty() {
+                    ui.add_space(10.0);
+                    theme::card_frame(theme::BG_SURFACE).show(ui, |ui| {
+                        ui.set_min_width(inner_w);
+                        ui.set_max_width(inner_w);
 
-                // 2. Add Model (API Key OR Local Model — supports adding many!)
-                theme::card_frame(theme::BG_CARD).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Add Model").strong().size(13.5));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if theme::header_pill(
-                                ui,
-                                "Local Model",
-                                self.add_model_tab == AddModelTab::Local,
-                                theme::ACCENT,
-                                theme::ACCENT_SOFT,
-                            )
-                            .clicked()
-                            {
-                                self.add_model_tab = AddModelTab::Local;
-                            }
-                            if theme::header_pill(
-                                ui,
-                                "API Key",
-                                self.add_model_tab == AddModelTab::ApiKey,
-                                theme::ACCENT,
-                                theme::ACCENT_SOFT,
-                            )
-                            .clicked()
-                            {
-                                self.add_model_tab = AddModelTab::ApiKey;
-                            }
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Add Model")
+                                    .strong()
+                                    .size(14.0)
+                                    .color(theme::TEXT_PRIMARY),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                theme::segmented_bar(
+                                    ui,
+                                    &[
+                                        (AddModelTab::ApiKey, "API Key"),
+                                        (AddModelTab::Local, "Local Model"),
+                                    ],
+                                    &mut self.add_model_tab,
+                                );
+                            });
                         });
-                    });
-                    ui.add_space(8.0);
+                        ui.add_space(10.0);
 
-                    match self.add_model_tab {
-                        AddModelTab::ApiKey => {
-                            theme::input_frame().show(ui, |ui| {
-                                theme::clean_text_edit(
-                                    ui,
-                                    "add_api_name",
-                                    &mut self.new_api_name,
-                                    "Name (e.g. Free Gemini, My Claude, GPT)",
-                                    None,
-                                    false,
-                                );
-                            });
-                            ui.add_space(6.0);
-
-                            ui.horizontal(|ui| {
-                                let w = (ui.available_width() - 68.0).max(120.0);
+                        match self.add_model_tab {
+                            AddModelTab::ApiKey => {
                                 theme::input_frame().show(ui, |ui| {
-                                    ui.set_width(w - 24.0);
-                                    let changed = theme::clean_text_edit(
-                                        ui,
-                                        "add_api_key",
-                                        &mut self.new_api_key,
-                                        "Paste any API key (Claude, Gemini, OpenAI, OpenRouter)",
-                                        None,
-                                        !self.show_api_key,
-                                    )
-                                    .changed();
-                                    if changed && !self.new_api_key.trim().is_empty() {
-                                        let (prov, default_model) =
-                                            detect_provider_from_key(&self.new_api_key);
-                                        self.new_api_provider = prov;
-                                        self.new_api_model = default_model.to_string();
-                                        let trimmed = self.new_api_key.trim().to_string();
-                                        if trimmed.len() >= 20 && trimmed != self.last_probed_key {
-                                            self.last_probed_key = trimmed.clone();
-                                            self.is_fetching_remote = true;
-                                            let tx = self.tx.clone();
-                                            let rctx = ctx.clone();
-                                            thread::spawn(move || {
-                                                let list = fetch_provider_models(prov, &trimmed);
-                                                let _ = tx.send(WorkerEvent::RemoteModelsFetched(list));
-                                                rctx.request_repaint();
-                                            });
-                                        }
-                                    }
-                                });
-                                if ui
-                                    .button(if self.show_api_key { "Hide" } else { "Show" })
-                                    .clicked()
-                                {
-                                    self.show_api_key = !self.show_api_key;
-                                }
-                            });
-
-                            ui.add_space(6.0);
-                            ui.horizontal_wrapped(|ui| {
-                                for prov in [
-                                    ProviderKind::Gemini,
-                                    ProviderKind::Anthropic,
-                                    ProviderKind::OpenAi,
-                                    ProviderKind::OpenRouter,
-                                ] {
-                                    if theme::header_pill(
-                                        ui,
-                                        prov.label(),
-                                        self.new_api_provider == prov,
-                                        theme::GREEN,
-                                        theme::GREEN_SOFT,
-                                    )
-                                    .clicked()
-                                    {
-                                        self.new_api_provider = prov;
-                                        self.new_api_model =
-                                            default_model_for_provider(prov).to_string();
-                                        self.fetched_remote_models.clear();
-                                        let trimmed = self.new_api_key.trim().to_string();
-                                        if trimmed.len() >= 20 {
-                                            self.is_fetching_remote = true;
-                                            let tx = self.tx.clone();
-                                            let rctx = ctx.clone();
-                                            thread::spawn(move || {
-                                                let list = fetch_provider_models(prov, &trimmed);
-                                                let _ = tx.send(WorkerEvent::RemoteModelsFetched(list));
-                                                rctx.request_repaint();
-                                            });
-                                        }
-                                    }
-                                }
-                                if !self.new_api_key.trim().is_empty() {
-                                    if self.is_fetching_remote {
-                                        ui.spinner();
-                                    } else if ui.small_button("Detect latest").clicked() {
-                                        let prov = self.new_api_provider;
-                                        let key = self.new_api_key.trim().to_string();
-                                        self.is_fetching_remote = true;
-                                        let tx = self.tx.clone();
-                                        let rctx = ctx.clone();
-                                        thread::spawn(move || {
-                                            let list = fetch_provider_models(prov, &key);
-                                            let _ =
-                                                tx.send(WorkerEvent::RemoteModelsFetched(list));
-                                            rctx.request_repaint();
-                                        });
-                                    }
-                                }
-                            });
-
-                            ui.add_space(6.0);
-                            theme::input_frame().show(ui, |ui| {
-                                theme::clean_text_edit(
-                                    ui,
-                                    "add_api_model",
-                                    &mut self.new_api_model,
-                                    "Search models or enter ID (e.g. sonnet, free, deepseek)…",
-                                    None,
-                                    false,
-                                );
-                            });
-
-                            if !self.fetched_remote_models.is_empty() {
-                                let (matches, total_matches) = filter_model_catalog(
-                                    &self.fetched_remote_models,
-                                    &self.new_api_model,
-                                    8,
-                                );
-                                ui.add_space(4.0);
-                                if total_matches > matches.len() {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "Showing {} of {} models — type in Model box to filter",
-                                            matches.len(),
-                                            total_matches
-                                        ))
-                                        .size(10.8)
-                                        .color(theme::TEXT_MUTED),
-                                    );
-                                }
-                                ui.horizontal_wrapped(|ui| {
-                                    for m in matches {
-                                        let active = m == self.new_api_model.trim();
-                                        if theme::header_pill(
-                                            ui,
-                                            &m,
-                                            active,
-                                            theme::GREEN,
-                                            theme::GREEN_SOFT,
-                                        )
-                                        .clicked()
-                                        {
-                                            self.new_api_model = m;
-                                        }
-                                    }
-                                });
-                            }
-
-                            ui.add_space(8.0);
-                            let add_btn = egui::Button::new(
-                                RichText::new("+ Add Model")
-                                    .color(Color32::WHITE)
-                                    .strong(),
-                            )
-                            .fill(theme::ACCENT);
-                            if ui.add(add_btn).clicked() && !self.new_api_key.trim().is_empty() {
-                                let prov = self.new_api_provider;
-                                let name = if self.new_api_name.trim().is_empty() {
-                                    prov.label().to_string()
-                                } else {
-                                    self.new_api_name.trim().to_string()
-                                };
-                                let model_name = if self.new_api_model.trim().is_empty() {
-                                    default_model_for_provider(prov).to_string()
-                                } else {
-                                    self.new_api_model.trim().to_string()
-                                };
-                                let entry = ModelEntry {
-                                    id: self.config.next_model_id(),
-                                    name: name.clone(),
-                                    provider: prov,
-                                    api_key: self.new_api_key.trim().to_string(),
-                                    base_url: String::new(),
-                                    model_name,
-                                };
-                                self.config.models.push(entry);
-                                let _ = self.config.save();
-                                self.new_api_name.clear();
-                                self.new_api_key.clear();
-                                self.new_api_model.clear();
-                                self.fetched_remote_models.clear();
-                                self.set_toast(format!("Added {}", name));
-                            }
-                        }
-
-                        AddModelTab::Local => {
-                            theme::input_frame().show(ui, |ui| {
-                                theme::clean_text_edit(
-                                    ui,
-                                    "add_local_name",
-                                    &mut self.new_local_name,
-                                    "Name (e.g. Local Qwen, Laptop Llama)",
-                                    None,
-                                    false,
-                                );
-                            });
-                            ui.add_space(6.0);
-
-                            ui.horizontal(|ui| {
-                                let w = (ui.available_width() - 68.0).max(120.0);
-                                theme::input_frame().show(ui, |ui| {
-                                    ui.set_width(w - 24.0);
                                     theme::clean_text_edit(
                                         ui,
-                                        "add_local_url",
-                                        &mut self.new_local_url,
-                                        "default (leave as-is for Ollama / LM Studio)",
+                                        "add_api_name",
+                                        &mut self.new_api_name,
+                                        "Nickname (e.g. My Claude, Gemini, OpenRouter)",
                                         None,
                                         false,
                                     );
                                 });
-                                if ui
-                                    .add_enabled(!self.is_scanning_local, egui::Button::new("Scan"))
-                                    .clicked()
-                                {
-                                    self.is_scanning_local = true;
-                                    self.local_scan_status = "Scanning…".into();
-                                    let url = self.new_local_url.clone();
-                                    let tx = self.tx.clone();
-                                    let rctx = ctx.clone();
-                                    thread::spawn(move || {
-                                        let res = discover_local_models(&url);
-                                        let _ = tx.send(WorkerEvent::LocalScanDone(res));
-                                        rctx.request_repaint();
+                                ui.add_space(6.0);
+
+                                ui.horizontal(|ui| {
+                                    let w = (ui.available_width() - 62.0).max(120.0);
+                                    theme::input_frame().show(ui, |ui| {
+                                        ui.set_width(w - 24.0);
+                                        let changed = theme::clean_text_edit(
+                                            ui,
+                                            "add_api_key",
+                                            &mut self.new_api_key,
+                                            "Paste API key (Claude, Gemini, OpenAI, OpenRouter)",
+                                            None,
+                                            !self.show_api_key,
+                                        )
+                                        .changed();
+                                        if changed && !self.new_api_key.trim().is_empty() {
+                                            let (prov, default_model) =
+                                                detect_provider_from_key(&self.new_api_key);
+                                            self.new_api_provider = prov;
+                                            self.new_api_model = default_model.to_string();
+                                            let trimmed = self.new_api_key.trim().to_string();
+                                            if trimmed.len() >= 20
+                                                && trimmed != self.last_probed_key
+                                            {
+                                                self.last_probed_key = trimmed.clone();
+                                                self.is_fetching_remote = true;
+                                                let tx = self.tx.clone();
+                                                let rctx = ctx.clone();
+                                                thread::spawn(move || {
+                                                    let list =
+                                                        fetch_provider_models(prov, &trimmed);
+                                                    let _ = tx.send(
+                                                        WorkerEvent::RemoteModelsFetched(list),
+                                                    );
+                                                    rctx.request_repaint();
+                                                });
+                                            }
+                                        }
                                     });
-                                }
-                            });
-                            ui.label(
-                                RichText::new("Leave as `default` unless you changed Ollama / LM Studio settings.")
-                                    .size(11.0)
-                                    .color(theme::TEXT_MUTED),
-                            );
+                                    if theme::ghost_button(
+                                        ui,
+                                        if self.show_api_key { "Hide" } else { "Show" },
+                                    )
+                                    .clicked()
+                                    {
+                                        self.show_api_key = !self.show_api_key;
+                                    }
+                                });
 
-                            if !self.local_scan_status.is_empty() {
-                                ui.add_space(3.0);
-                                ui.label(
-                                    RichText::new(&self.local_scan_status)
-                                        .size(11.5)
-                                        .color(theme::ACCENT),
-                                );
-                            }
-
-                            if !self.discovered_local_models.is_empty() {
-                                ui.add_space(4.0);
+                                ui.add_space(8.0);
                                 ui.horizontal_wrapped(|ui| {
-                                    for m in self.discovered_local_models.clone() {
-                                        if ui.small_button(&m).clicked() {
-                                            self.new_local_model = m;
+                                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                    for prov in [
+                                        ProviderKind::Gemini,
+                                        ProviderKind::Anthropic,
+                                        ProviderKind::OpenAi,
+                                        ProviderKind::OpenRouter,
+                                    ] {
+                                        if theme::header_pill(
+                                            ui,
+                                            prov.label(),
+                                            self.new_api_provider == prov,
+                                            theme::TEAL,
+                                            theme::GREEN_SOFT,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.new_api_provider = prov;
+                                            self.new_api_model =
+                                                default_model_for_provider(prov).to_string();
+                                            self.fetched_remote_models.clear();
+                                            let trimmed = self.new_api_key.trim().to_string();
+                                            if trimmed.len() >= 20 {
+                                                self.is_fetching_remote = true;
+                                                let tx = self.tx.clone();
+                                                let rctx = ctx.clone();
+                                                thread::spawn(move || {
+                                                    let list =
+                                                        fetch_provider_models(prov, &trimmed);
+                                                    let _ = tx.send(
+                                                        WorkerEvent::RemoteModelsFetched(list),
+                                                    );
+                                                    rctx.request_repaint();
+                                                });
+                                            }
+                                        }
+                                    }
+                                    if !self.new_api_key.trim().is_empty() {
+                                        if self.is_fetching_remote {
+                                            ui.spinner();
+                                        } else if theme::ghost_button(ui, "Refresh models")
+                                            .clicked()
+                                        {
+                                            let prov = self.new_api_provider;
+                                            let key = self.new_api_key.trim().to_string();
+                                            self.is_fetching_remote = true;
+                                            let tx = self.tx.clone();
+                                            let rctx = ctx.clone();
+                                            thread::spawn(move || {
+                                                let list = fetch_provider_models(prov, &key);
+                                                let _ = tx
+                                                    .send(WorkerEvent::RemoteModelsFetched(list));
+                                                rctx.request_repaint();
+                                            });
                                         }
                                     }
                                 });
+
+                                ui.add_space(6.0);
+                                theme::input_frame().show(ui, |ui| {
+                                    theme::clean_text_edit(
+                                        ui,
+                                        "add_api_model",
+                                        &mut self.new_api_model,
+                                        "Search models or enter ID (e.g. sonnet, free, deepseek)…",
+                                        None,
+                                        false,
+                                    );
+                                });
+
+                                if !self.fetched_remote_models.is_empty() {
+                                    let (matches, total_matches) = filter_model_catalog(
+                                        &self.fetched_remote_models,
+                                        &self.new_api_model,
+                                        8,
+                                    );
+                                    ui.add_space(5.0);
+                                    if total_matches > matches.len() {
+                                        theme::wrap_label(
+                                            ui,
+                                            RichText::new(format!(
+                                                "Showing {} of {} models — type above to filter",
+                                                matches.len(),
+                                                total_matches
+                                            ))
+                                            .size(11.0)
+                                            .color(theme::TEXT_MUTED),
+                                        );
+                                    }
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                        for m in matches {
+                                            let active = m == self.new_api_model.trim();
+                                            if theme::header_pill(
+                                                ui,
+                                                &m,
+                                                active,
+                                                theme::TEAL,
+                                                theme::GREEN_SOFT,
+                                            )
+                                            .clicked()
+                                            {
+                                                self.new_api_model = m;
+                                            }
+                                        }
+                                    });
+                                }
+
+                                ui.add_space(10.0);
+                                if theme::primary_button(ui, "Save Model").clicked()
+                                    && !self.new_api_key.trim().is_empty()
+                                {
+                                    let prov = self.new_api_provider;
+                                    let name = if self.new_api_name.trim().is_empty() {
+                                        prov.label().to_string()
+                                    } else {
+                                        self.new_api_name.trim().to_string()
+                                    };
+                                    let model_name = if self.new_api_model.trim().is_empty() {
+                                        default_model_for_provider(prov).to_string()
+                                    } else {
+                                        self.new_api_model.trim().to_string()
+                                    };
+                                    let entry = ModelEntry {
+                                        id: self.config.next_model_id(),
+                                        name: name.clone(),
+                                        provider: prov,
+                                        api_key: self.new_api_key.trim().to_string(),
+                                        base_url: String::new(),
+                                        model_name,
+                                    };
+                                    self.config.models.push(entry);
+                                    let _ = self.config.save();
+                                    self.new_api_name.clear();
+                                    self.new_api_key.clear();
+                                    self.new_api_model.clear();
+                                    self.fetched_remote_models.clear();
+                                    self.show_add_model_form = false;
+                                    self.set_toast(format!("Added {}", name));
+                                }
                             }
 
-                            ui.add_space(6.0);
-                            theme::input_frame().show(ui, |ui| {
-                                theme::clean_text_edit(
-                                    ui,
-                                    "add_local_model",
-                                    &mut self.new_local_model,
-                                    "Model name (e.g. qwen2.5:7b, llama3.2)",
-                                    None,
-                                    false,
-                                );
-                            });
+                            AddModelTab::Local => {
+                                theme::input_frame().show(ui, |ui| {
+                                    theme::clean_text_edit(
+                                        ui,
+                                        "add_local_name",
+                                        &mut self.new_local_name,
+                                        "Nickname (e.g. Local Qwen, Laptop Llama)",
+                                        None,
+                                        false,
+                                    );
+                                });
+                                ui.add_space(6.0);
 
-                            ui.add_space(8.0);
-                            let add_btn = egui::Button::new(
-                                RichText::new("+ Add Local Model")
-                                    .color(Color32::WHITE)
-                                    .strong(),
-                            )
-                            .fill(theme::ACCENT);
-                            if ui.add(add_btn).clicked() && !self.new_local_model.trim().is_empty()
-                            {
-                                let model_name = self.new_local_model.trim().to_string();
-                                let name = if self.new_local_name.trim().is_empty() {
-                                    model_name.clone()
-                                } else {
-                                    self.new_local_name.trim().to_string()
-                                };
-                                let url = if self.new_local_url.trim().is_empty() {
-                                    "default".into()
-                                } else {
-                                    self.new_local_url.trim().to_string()
-                                };
-                                let entry = ModelEntry {
-                                    id: self.config.next_model_id(),
-                                    name: name.clone(),
-                                    provider: ProviderKind::LocalOpenAi,
-                                    api_key: String::new(),
-                                    base_url: url,
-                                    model_name,
-                                };
-                                self.config.models.push(entry);
-                                let _ = self.config.save();
-                                self.new_local_name.clear();
-                                self.new_local_model.clear();
-                                self.set_toast(format!("Added {}", name));
+                                ui.horizontal(|ui| {
+                                    let w = (ui.available_width() - 62.0).max(120.0);
+                                    theme::input_frame().show(ui, |ui| {
+                                        ui.set_width(w - 24.0);
+                                        theme::clean_text_edit(
+                                            ui,
+                                            "add_local_url",
+                                            &mut self.new_local_url,
+                                            "default (leave as-is for Ollama / LM Studio)",
+                                            None,
+                                            false,
+                                        );
+                                    });
+                                    if !self.is_scanning_local
+                                        && theme::ghost_button(ui, "Scan").clicked()
+                                    {
+                                        self.is_scanning_local = true;
+                                        self.local_scan_status = "Scanning…".into();
+                                        let url = self.new_local_url.clone();
+                                        let tx = self.tx.clone();
+                                        let rctx = ctx.clone();
+                                        thread::spawn(move || {
+                                            let res = discover_local_models(&url);
+                                            let _ = tx.send(WorkerEvent::LocalScanDone(res));
+                                            rctx.request_repaint();
+                                        });
+                                    } else if self.is_scanning_local {
+                                        ui.spinner();
+                                    }
+                                });
+                                ui.add_space(2.0);
+                                theme::wrap_label(
+                                    ui,
+                                    RichText::new(
+                                        "Leave as default unless you changed your Ollama or LM Studio port.",
+                                    )
+                                    .size(11.0)
+                                    .color(theme::TEXT_MUTED),
+                                );
+
+                                if !self.local_scan_status.is_empty() {
+                                    ui.add_space(4.0);
+                                    theme::wrap_label(
+                                        ui,
+                                        RichText::new(&self.local_scan_status)
+                                            .size(11.5)
+                                            .color(theme::ACCENT),
+                                    );
+                                }
+
+                                if !self.discovered_local_models.is_empty() {
+                                    ui.add_space(5.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                        for m in self.discovered_local_models.clone() {
+                                            let active = m == self.new_local_model.trim();
+                                            if theme::header_pill(
+                                                ui,
+                                                &m,
+                                                active,
+                                                theme::TEAL,
+                                                theme::GREEN_SOFT,
+                                            )
+                                            .clicked()
+                                            {
+                                                self.new_local_model = m;
+                                            }
+                                        }
+                                    });
+                                }
+
+                                ui.add_space(6.0);
+                                theme::input_frame().show(ui, |ui| {
+                                    theme::clean_text_edit(
+                                        ui,
+                                        "add_local_model",
+                                        &mut self.new_local_model,
+                                        "Model name (e.g. qwen2.5:7b, llama3.2)",
+                                        None,
+                                        false,
+                                    );
+                                });
+
+                                ui.add_space(10.0);
+                                if theme::primary_button(ui, "Save Local Model").clicked()
+                                    && !self.new_local_model.trim().is_empty()
+                                {
+                                    let model_name = self.new_local_model.trim().to_string();
+                                    let name = if self.new_local_name.trim().is_empty() {
+                                        model_name.clone()
+                                    } else {
+                                        self.new_local_name.trim().to_string()
+                                    };
+                                    let url = if self.new_local_url.trim().is_empty() {
+                                        "default".into()
+                                    } else {
+                                        self.new_local_url.trim().to_string()
+                                    };
+                                    let entry = ModelEntry {
+                                        id: self.config.next_model_id(),
+                                        name: name.clone(),
+                                        provider: ProviderKind::LocalOpenAi,
+                                        api_key: String::new(),
+                                        base_url: url,
+                                        model_name,
+                                    };
+                                    self.config.models.push(entry);
+                                    let _ = self.config.save();
+                                    self.new_local_name.clear();
+                                    self.new_local_model.clear();
+                                    self.show_add_model_form = false;
+                                    self.set_toast(format!("Added {}", name));
+                                }
                             }
                         }
-                    }
-                });
+                    });
+                }
 
-                // 3. Model Routing (assign any saved model to each task role!)
-                if !self.config.models.is_empty() {
+                // 3. Task Routing (progressive disclosure: clean 1-liner if 1 model, pickers if 2+)
+                if self.config.models.len() == 1 {
+                    ui.add_space(10.0);
+                    theme::card_frame(theme::BG_SURFACE).show(ui, |ui| {
+                        ui.set_min_width(inner_w);
+                        ui.set_max_width(inner_w);
+                        ui.label(
+                            RichText::new("Task Routing")
+                                .strong()
+                                .size(13.5)
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                        ui.add_space(3.0);
+                        theme::wrap_label(
+                            ui,
+                            RichText::new(format!(
+                                "All tasks currently use {}. Add a second model (like a free local Ollama model) to split light checks from heavy fixes.",
+                                self.config.models[0].name
+                            ))
+                            .size(12.0)
+                            .color(theme::TEXT_MUTED),
+                        );
+                    });
+                } else if self.config.models.len() >= 2 {
                     ui.add_space(10.0);
                     theme::card_frame(theme::BG_CARD).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(RichText::new("Model Routing").strong().size(13.5));
-                        ui.add_space(6.0);
+                        ui.set_min_width(inner_w);
+                        ui.set_max_width(inner_w);
+                        ui.label(RichText::new("Task Routing").strong().size(14.5));
+                        ui.add_space(2.0);
+                        theme::wrap_label(
+                            ui,
+                            RichText::new("Choose which model handles each type of job.")
+                                .size(11.5)
+                                .color(theme::TEXT_MUTED),
+                        );
+                        ui.add_space(8.0);
 
                         let models_snapshot = self.config.models.clone();
                         let mut changed = false;
@@ -3088,40 +3368,41 @@ impl ItGaiApp {
                         changed |= render_model_picker(
                             ui,
                             "route_ro",
-                            "Read-only checks",
+                            "Quick read-only checks",
                             &mut self.config.routing.readonly_model_id,
                             &models_snapshot,
                         );
                         changed |= render_model_picker(
                             ui,
                             "route_reason",
-                            "Reasoning & reversible fixes",
+                            "Problem solving & safe fixes",
                             &mut self.config.routing.reasoning_model_id,
                             &models_snapshot,
                         );
                         changed |= render_model_picker(
                             ui,
                             "route_irrev",
-                            "Irreversible safety review",
+                            "Permanent change safety check",
                             &mut self.config.routing.irreversible_review_model_id,
                             &models_snapshot,
                         );
                         changed |= render_model_picker(
                             ui,
                             "route_sum",
-                            "Post-task memory summary",
+                            "Saving fix notes to Memory",
                             &mut self.config.routing.summary_model_id,
                             &models_snapshot,
                         );
 
-                        ui.add_space(4.0);
-                        if ui
-                            .checkbox(
-                                &mut self.config.routing.auto_fallback,
-                                "Auto-fallback if a model is offline",
-                            )
-                            .changed()
-                        {
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+                        if theme::setting_toggle_row(
+                            ui,
+                            "Auto-fallback",
+                            "Switch to another saved model if the chosen one is offline",
+                            &mut self.config.routing.auto_fallback,
+                        ) {
                             changed = true;
                         }
 
@@ -3133,49 +3414,67 @@ impl ItGaiApp {
 
                 ui.add_space(10.0);
 
-                // 4. Behavior & Safety
+                // 4. Preferences (tactile teal switches with plain-English explanations!)
                 theme::card_frame(theme::BG_CARD).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(RichText::new("Behavior").strong().size(13.5));
+                    ui.set_min_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    ui.label(RichText::new("Preferences").strong().size(14.5));
+                    ui.add_space(10.0);
+
+                    if theme::setting_toggle_row(
+                        ui,
+                        "Auto-run safe fixes",
+                        "Applies undoable fixes automatically; always asks before permanent changes",
+                        &mut self.config.auto_run_reversible,
+                    ) {
+                        let _ = self.config.save();
+                    }
+                    ui.add_space(6.0);
+                    ui.separator();
                     ui.add_space(6.0);
 
-                    if ui
-                        .checkbox(
-                            &mut self.config.auto_run_reversible,
-                            "Auto-run fixes except irreversible / severe actions",
-                        )
-                        .changed()
-                    {
+                    if theme::setting_toggle_row(
+                        ui,
+                        "Technical language",
+                        "Show terminal commands and technical terms upfront instead of plain English",
+                        &mut self.config.technical_mode,
+                    ) {
                         let _ = self.config.save();
                     }
-                    if ui
-                        .checkbox(&mut self.config.technical_mode, "Technical language by default")
-                        .changed()
-                    {
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+
+                    if theme::setting_toggle_row(
+                        ui,
+                        "Deep reasoning",
+                        "Think carefully step-by-step before suggesting a fix",
+                        &mut self.config.extended_thinking,
+                    ) {
                         let _ = self.config.save();
                     }
-                    if ui
-                        .checkbox(
-                            &mut self.config.extended_thinking,
-                            "Deep reasoning before answering",
-                        )
-                        .changed()
-                    {
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+
+                    if theme::setting_toggle_row(
+                        ui,
+                        "Hide passwords & API keys",
+                        "Automatically scrub private keys and passwords before sending to AI",
+                        &mut self.config.redaction_enabled,
+                    ) {
                         let _ = self.config.save();
                     }
-                    if ui
-                        .checkbox(
-                            &mut self.config.redaction_enabled,
-                            "Scrub API keys & passwords automatically",
-                        )
-                        .changed()
-                    {
-                        let _ = self.config.save();
-                    }
-                    if ui
-                        .checkbox(&mut self.config.always_on_top, "Keep window on top")
-                        .changed()
-                    {
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+
+                    if theme::setting_toggle_row(
+                        ui,
+                        "Keep window on top",
+                        "Float IT gAI above your other windows while troubleshooting",
+                        &mut self.config.always_on_top,
+                    ) {
                         let level = if self.config.always_on_top {
                             egui::WindowLevel::AlwaysOnTop
                         } else {
@@ -3189,14 +3488,30 @@ impl ItGaiApp {
                 #[cfg(target_os = "linux")]
                 {
                     ui.add_space(10.0);
-                    theme::card_frame(theme::BG_CARD).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
+                    theme::card_frame(theme::BG_SURFACE).show(ui, |ui| {
+                        ui.set_min_width(inner_w);
+                        ui.set_max_width(inner_w);
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("App Menu Shortcut").strong().size(13.5));
+                            ui.vertical(|ui| {
+                                ui.set_width((inner_w - 86.0).max(120.0));
+                                theme::wrap_label(
+                                    ui,
+                                    RichText::new("App Menu Shortcut")
+                                        .strong()
+                                        .size(13.0)
+                                        .color(theme::TEXT_PRIMARY),
+                                );
+                                theme::wrap_label(
+                                    ui,
+                                    RichText::new("Pin IT gAI to your GNOME apps launcher")
+                                        .size(11.5)
+                                        .color(theme::TEXT_MUTED),
+                                );
+                            });
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if ui.button("Install").clicked() {
+                                    if theme::ghost_button(ui, "Install").clicked() {
                                         match install_linux_desktop_entry() {
                                             Ok(_) => self.set_toast("Shortcut installed"),
                                             Err(e) => self.set_toast(e.to_string()),
@@ -3207,6 +3522,7 @@ impl ItGaiApp {
                         });
                     });
                 }
+                ui.add_space(12.0);
             });
     }
 }
@@ -3234,6 +3550,7 @@ impl eframe::App for ItGaiApp {
                 self.current_session_id = None;
                 self.session_context = None;
                 self.pending_action = None;
+                self.show_home_dashboard = true;
                 self.focus_command_bar = true;
             }
             if esc {
@@ -3263,7 +3580,7 @@ impl eframe::App for ItGaiApp {
 
         // On Home Workbench the Command Palette lives prominently at top;
         // once inside an active incident, dock the follow-up bar cleanly at the bottom.
-        if self.tab == ActiveTab::Ask && !self.messages.is_empty() {
+        if self.tab == ActiveTab::Ask && !self.show_home_dashboard && !self.messages.is_empty() {
             egui::TopBottomPanel::bottom("composer_panel")
                 .frame(
                     egui::Frame::new()
@@ -3440,6 +3757,60 @@ fn render_formatted_text(ui: &mut egui::Ui, text: &str, copy_toast: &mut Option<
         flush_code(ui, &mut code_buf, copy_toast, &mut block_idx);
     } else {
         flush_prose(ui, &mut prose_buf);
+    }
+}
+
+/// Filters out Linux system submounts (`/etc`, `/var`, `/boot`, `/sysroot`) and deduplicates
+/// shared btrfs partitions (like `/`, `/etc`, `/var`, `/var/home`) so My PC shows real drives.
+fn deduplicated_disks(
+    disks: &[itgai_core::profile::DiskSummary],
+) -> Vec<itgai_core::profile::DiskSummary> {
+    let mut kept: Vec<itgai_core::profile::DiskSummary> = Vec::new();
+    for d in disks {
+        let m = d.mount.as_str();
+        if m == "/etc"
+            || m == "/var"
+            || m == "/boot"
+            || m == "/boot/efi"
+            || m.starts_with("/sysroot")
+            || m.starts_with("/ostree")
+            || d.total_gb < 2.5
+        {
+            continue;
+        }
+        let already_same_volume = kept.iter().any(|existing| {
+            (existing.total_gb - d.total_gb).abs() < 1.5
+                && (existing.free_gb - d.free_gb).abs() < 1.5
+        });
+        if !already_same_volume {
+            kept.push(d.clone());
+        }
+    }
+    // Fallback if every mount got filtered out
+    if kept.is_empty() && !disks.is_empty() {
+        kept.push(disks[0].clone());
+    }
+    kept
+}
+
+/// Converts raw mount paths into plain-English drive names.
+fn friendly_drive_name(mount: &str) -> String {
+    match mount {
+        "/" | "/var/home" | "/home" => "Main Drive".into(),
+        m if m.ends_with("/games") || m.ends_with("/Games") => "Games Drive".into(),
+        m if m.len() == 2 && m.ends_with(':') => format!("Drive {}", m),
+        m => {
+            let tail = m
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .unwrap_or(m);
+            let mut chars = tail.chars();
+            match chars.next() {
+                Some(first) => format!("{}{} Drive", first.to_uppercase(), chars.as_str()),
+                None => m.to_string(),
+            }
+        }
     }
 }
 

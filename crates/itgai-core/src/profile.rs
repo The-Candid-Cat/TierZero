@@ -15,8 +15,12 @@ pub struct DiskSummary {
     pub used_pct: f32,
 }
 
+pub const PROFILE_SCHEMA_VERSION: u32 = 2;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MachineProfile {
+    #[serde(default)]
+    pub schema_version: u32,
     pub collected_at: DateTime<Utc>,
     pub hostname: String,
     pub os_name: String,
@@ -47,7 +51,7 @@ impl MachineProfile {
         if let Ok(raw) = fs::read_to_string(&path) {
             if let Ok(profile) = serde_json::from_str::<Self>(&raw) {
                 let age = Utc::now().signed_duration_since(profile.collected_at);
-                if age.num_hours() < 12 {
+                if profile.schema_version == PROFILE_SCHEMA_VERSION && age.num_hours() < 12 {
                     return profile;
                 }
             }
@@ -114,6 +118,7 @@ impl MachineProfile {
         let disks = collect_disks();
 
         Self {
+            schema_version: PROFILE_SCHEMA_VERSION,
             collected_at: Utc::now(),
             hostname,
             os_name,

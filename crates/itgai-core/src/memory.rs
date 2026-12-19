@@ -89,6 +89,43 @@ impl MemoryStore {
         } else {
             entry.category.trim().to_lowercase()
         };
+        let title_clean = entry.title.trim();
+
+        // Deduplicate if an identical title was already saved recently
+        let existing_id: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM memories WHERE lower(title) = lower(?1) ORDER BY id DESC LIMIT 1",
+                params![title_clean],
+                |r| r.get(0),
+            )
+            .ok();
+        if let Some(eid) = existing_id {
+            conn.execute(
+                "UPDATE memories SET created_at=?1, category=?2, symptom=?3, root_cause=?4, solution=?5, revert_hint=?6, tags=?7 WHERE id=?8",
+                params![
+                    now,
+                    category,
+                    entry.symptom.trim(),
+                    entry.root_cause.trim(),
+                    entry.solution.trim(),
+                    entry.revert_hint.trim(),
+                    entry.tags.trim(),
+                    eid,
+                ],
+            )?;
+            let _ = self.sync_markdown();
+            return Ok(MemoryEntry {
+                id: eid,
+                created_at: now,
+                category,
+                title: title_clean.to_string(),
+                symptom: entry.symptom.trim().to_string(),
+                root_cause: entry.root_cause.trim().to_string(),
+                solution: entry.solution.trim().to_string(),
+                revert_hint: entry.revert_hint.trim().to_string(),
+                tags: entry.tags.trim().to_string(),
+            });
+        }
 
         conn.execute(
             "INSERT INTO memories (created_at, category, title, symptom, root_cause, solution, revert_hint, tags)
@@ -96,7 +133,7 @@ impl MemoryStore {
             params![
                 now,
                 category,
-                entry.title.trim(),
+                title_clean,
                 entry.symptom.trim(),
                 entry.root_cause.trim(),
                 entry.solution.trim(),
