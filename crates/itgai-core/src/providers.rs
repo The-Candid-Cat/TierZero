@@ -322,7 +322,7 @@ fn call_gemini(
     let mut fallback_candidates: Vec<String> = Vec::new();
     let mut tried = vec![model_id.clone()];
 
-    for attempt in 0..4 {
+    for attempt in 0..7 {
         let url = format!(
             "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
             model_id
@@ -342,11 +342,11 @@ fn call_gemini(
         if status.is_success() {
             break;
         }
-        // Self-heal automatically on 404 (deprecated) or 503/429 (free-tier high demand spike)
+        // Self-heal automatically on 404 (deprecated) or 503/429 (free-tier limit:0 or high demand)
         let retryable = status == reqwest::StatusCode::NOT_FOUND
             || status == reqwest::StatusCode::SERVICE_UNAVAILABLE
             || status == reqwest::StatusCode::TOO_MANY_REQUESTS;
-        if retryable && attempt < 3 {
+        if retryable && attempt < 6 {
             if fallback_candidates.is_empty() {
                 fallback_candidates = fetch_provider_models(ProviderKind::Gemini, &model.api_key);
             }

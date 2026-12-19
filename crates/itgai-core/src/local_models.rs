@@ -213,23 +213,27 @@ fn score_gemini_model(name: &str) -> (u32, u32, u32) {
         major = nums.next().and_then(|s| s.parse().ok()).unwrap_or(0);
         minor = nums.next().and_then(|s| s.parse().ok()).unwrap_or(0);
     }
-    let tier = if l.contains("flash") && !l.contains("lite") && !l.contains("exp") {
-        50
-    } else if l.contains("flash-lite") && !l.contains("exp") {
-        45
-    } else if l.contains("pro") && !l.contains("exp") {
-        35
+    // Prioritize free-tier-eligible fast models (flash / flash-lite / hydrogen) first
+    // so auto-detect & fallback don't burn retries on paid-only models (limit: 0 on free tier).
+    let tier = if l.contains("flash-lite") && !l.contains("exp") {
+        95
+    } else if l.contains("flash") && !l.contains("exp") {
+        90
+    } else if l.contains("hydrogen") {
+        85
     } else if l.contains("flash") {
-        25
+        70
+    } else if l.contains("pro") || l.contains("helium") || l.contains("carbon") || l.contains("neon") {
+        30
     } else {
-        10
+        15
     };
-    let penalty = if l.contains("preview") || l.contains("exp") {
+    let stable_bonus = if l.contains("preview") || l.contains("exp") {
         0
     } else {
         10
     };
-    (major * 100 + minor, tier + penalty, 0)
+    (tier, major * 100 + minor, stable_bonus)
 }
 
 fn fetch_anthropic_live(client: &Client, key: &str) -> Vec<String> {
