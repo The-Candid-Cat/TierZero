@@ -93,8 +93,10 @@ pub struct ItGaiApp {
     is_fetching_remote: bool,
     last_probed_key: String,
 
-    // Inline model switcher for already-saved models
+    // Inline editor for already-saved models (name + model + local URL)
     editing_model_id: Option<String>,
+    editing_name_draft: String,
+    editing_url_draft: String,
     editing_model_draft: String,
     editing_model_choices: Vec<String>,
     is_fetching_edit_models: bool,
@@ -196,6 +198,8 @@ impl ItGaiApp {
             is_fetching_remote: false,
             last_probed_key: String::new(),
             editing_model_id: None,
+            editing_name_draft: String::new(),
+            editing_url_draft: String::new(),
             editing_model_draft: String::new(),
             editing_model_choices: Vec::new(),
             is_fetching_edit_models: false,
@@ -2042,8 +2046,7 @@ impl ItGaiApp {
                     } else {
                         let mut remove_id: Option<String> = None;
                         let mut start_edit: Option<ModelEntry> = None;
-                        let mut reuse_key_from: Option<ModelEntry> = None;
-                        let mut apply_model_change: Option<(String, String)> = None;
+                        let mut apply_edit: Option<(String, String, String, String)> = None;
                         let mut close_edit = false;
 
                         let snapshot = self.config.models.clone();
@@ -2087,21 +2090,11 @@ impl ItGaiApp {
                                                 if ui.small_button("Remove").clicked() {
                                                     remove_id = Some(m.id.clone());
                                                 }
-                                                if !m.is_local()
-                                                    && ui
-                                                        .small_button("+ Reuse key")
-                                                        .on_hover_text(
-                                                            "Add another model using this same API key",
-                                                        )
-                                                        .clicked()
-                                                {
-                                                    reuse_key_from = Some(m.clone());
-                                                }
                                                 if ui
                                                     .small_button(if is_editing {
                                                         "Close"
                                                     } else {
-                                                        "Switch model"
+                                                        "Edit"
                                                     })
                                                     .clicked()
                                                 {
@@ -2117,6 +2110,30 @@ impl ItGaiApp {
 
                                     if is_editing {
                                         ui.add_space(6.0);
+                                        theme::input_frame().show(ui, |ui| {
+                                            theme::clean_text_edit(
+                                                ui,
+                                                "edit_saved_model_name",
+                                                &mut self.editing_name_draft,
+                                                "Display name…",
+                                                None,
+                                                false,
+                                            );
+                                        });
+                                        if m.is_local() {
+                                            ui.add_space(5.0);
+                                            theme::input_frame().show(ui, |ui| {
+                                                theme::clean_text_edit(
+                                                    ui,
+                                                    "edit_saved_model_url",
+                                                    &mut self.editing_url_draft,
+                                                    "Server URL (default)",
+                                                    None,
+                                                    false,
+                                                );
+                                            });
+                                        }
+                                        ui.add_space(5.0);
                                         ui.horizontal(|ui| {
                                             let w = (ui.available_width() - 62.0).max(120.0);
                                             theme::input_frame().show(ui, |ui| {
@@ -2125,17 +2142,25 @@ impl ItGaiApp {
                                                     ui,
                                                     "edit_saved_model_id",
                                                     &mut self.editing_model_draft,
-                                                    "Search models or type model ID (e.g. free, sonnet, deepseek)…",
+                                                    "Search models or type model ID…",
                                                     None,
                                                     false,
                                                 );
                                             });
-                                            if ui.button("Save").clicked()
+                                            let save = egui::Button::new(
+                                                RichText::new("Save")
+                                                    .color(Color32::WHITE)
+                                                    .strong(),
+                                            )
+                                            .fill(theme::ACCENT);
+                                            if ui.add(save).clicked()
                                                 && !self.editing_model_draft.trim().is_empty()
                                             {
-                                                apply_model_change = Some((
+                                                apply_edit = Some((
                                                     m.id.clone(),
+                                                    self.editing_name_draft.trim().to_string(),
                                                     self.editing_model_draft.trim().to_string(),
+                                                    self.editing_url_draft.trim().to_string(),
                                                 ));
                                             }
                                         });
@@ -2168,7 +2193,8 @@ impl ItGaiApp {
                                             }
                                             ui.horizontal_wrapped(|ui| {
                                                 for choice in matches {
-                                                    let active = choice == m.model_name;
+                                                    let active =
+                                                        choice == self.editing_model_draft.trim();
                                                     if theme::header_pill(
                                                         ui,
                                                         &choice,
@@ -2178,8 +2204,7 @@ impl ItGaiApp {
                                                     )
                                                     .clicked()
                                                     {
-                                                        apply_model_change =
-                                                            Some((m.id.clone(), choice));
+                                                        self.editing_model_draft = choice;
                                                     }
                                                 }
                                             });
@@ -2195,6 +2220,8 @@ impl ItGaiApp {
                         }
                         if let Some(m) = start_edit {
                             self.editing_model_id = Some(m.id.clone());
+                            self.editing_name_draft = m.name.clone();
+                            self.editing_url_draft = m.base_url.clone();
                             self.editing_model_draft = m.model_name.clone();
                             self.editing_model_choices.clear();
                             self.is_fetching_edit_models = true;
@@ -2210,33 +2237,26 @@ impl ItGaiApp {
                                 rctx.request_repaint();
                             });
                         }
-                        if let Some((id, new_model)) = apply_model_change {
+                        if let Some((id, new_name, new_model, new_url)) = apply_edit {
                             if let Some(entry) =
                                 self.config.models.iter_mut().find(|x| x.id == id)
                             {
-                                entry.model_name = new_model.clone();
+                                if !new_name.is_empty() {
+                                    entry.name = new_name;
+                                }
+                                entry.model_name = new_model;
+                                if entry.is_local() {
+                                    entry.base_url = if new_url.is_empty() {
+                                        "default".into()
+                                    } else {
+                                        new_url
+                                    };
+                                }
                                 let _ = self.config.save();
-                                self.toast = Some(format!("Switched to {}", new_model));
+                                self.toast = Some("Model updated".into());
                             }
                             self.editing_model_id = None;
                             self.editing_model_choices.clear();
-                        }
-                        if let Some(m) = reuse_key_from {
-                            self.add_model_tab = AddModelTab::ApiKey;
-                            self.new_api_provider = m.provider;
-                            self.new_api_key = m.api_key.clone();
-                            self.new_api_name = format!("{} (2)", m.name);
-                            self.new_api_model.clear();
-                            self.last_probed_key = m.api_key.clone();
-                            self.is_fetching_remote = true;
-                            let tx = self.tx.clone();
-                            let rctx = ctx.clone();
-                            thread::spawn(move || {
-                                let list = fetch_provider_models(m.provider, &m.api_key);
-                                let _ = tx.send(WorkerEvent::RemoteModelsFetched(list));
-                                rctx.request_repaint();
-                            });
-                            self.toast = Some("Key pre-filled below — pick another model & name".into());
                         }
                         if let Some(id) = remove_id {
                             if self.editing_model_id.as_deref() == Some(id.as_str()) {
