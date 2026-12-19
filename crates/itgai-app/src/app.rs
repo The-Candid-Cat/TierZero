@@ -1,18 +1,21 @@
 use crate::theme;
-use egui::{Color32, CornerRadius, Margin, RichText, ScrollArea, Stroke, Vec2, ViewportCommand};
+use egui::{
+    text::LayoutJob, Color32, CornerRadius, FontFamily, FontId, Margin, RichText, ScrollArea,
+    Stroke, TextFormat, Vec2, ViewportCommand,
+};
 use itgai_core::memory::NewMemoryEntry;
 use itgai_core::{
-    default_model_for_provider, detect_provider_from_key, discover_local_models,
-    execute_approved_action, fetch_provider_models, load_shell_history, open_path_in_file_manager,
-    read_clipboard_text, redact_secrets, snapshot_files_in_command, AgentResponse, AppConfig,
-    AuditStore, ChatMessage, ChatRole, ClaudeEngine, CommandLogEntry, ConversationSummary,
-    CostTracker, HealthPulse, LocalDiscoveryResult, MachineProfile, MemoryEntry, MemoryStore,
-    ModelEntry, NewCommandLog, PendingAction, ProviderKind, RoutingRole, ShellHistoryReport,
-    UndoPlan, UndoRunReport,
+    build_initial_context_snapshot, default_model_for_provider, detect_provider_from_key,
+    discover_local_models, execute_approved_action, fetch_provider_models, load_shell_history,
+    open_path_in_file_manager, read_clipboard_text, redact_secrets, snapshot_files_in_command,
+    AgentResponse, AppConfig, AuditStore, ChatMessage, ChatRole, ClaudeEngine, CommandLogEntry,
+    ConversationSummary, CostTracker, HealthPulse, LocalDiscoveryResult, MachineProfile,
+    MemoryEntry, MemoryStore, ModelEntry, NewCommandLog, PendingAction, ProviderKind, RoutingRole,
+    ShellHistoryReport, UndoPlan, UndoRunReport,
 };
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
@@ -76,6 +79,7 @@ pub struct ItGaiApp {
     new_mem_tags: String,
 
     current_session_id: Option<i64>,
+    session_context: Option<String>,
     messages: Vec<ChatMessage>,
     input_text: String,
     pending_action: Option<PendingAction>,
@@ -83,7 +87,7 @@ pub struct ItGaiApp {
     thinking_label: String,
     live_steps: Vec<String>,
     cost: CostTracker,
-    toast: Option<String>,
+    toast: Option<(String, Instant)>,
 
     // Add Model form state (supports adding many models!)
     add_model_tab: AddModelTab,
@@ -184,6 +188,7 @@ impl ItGaiApp {
             new_mem_revert: String::new(),
             new_mem_tags: String::new(),
             current_session_id: None,
+            session_context: None,
             messages: Vec::new(),
             input_text: String::new(),
             pending_action: None,
@@ -217,6 +222,25 @@ impl ItGaiApp {
             tx,
             rx,
         }
+    }
+
+    fn set_toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some((msg.into(), Instant::now()));
+    }
+
+    fn ensure_session_context(&mut self) -> String {
+        if let Some(ref cached) = self.session_context {
+            return cached.clone();
+        }
+        let snap = build_initial_context_snapshot(
+            &self.profile,
+            &self.pulse,
+            &self.memory_store,
+            &self.audit_store,
+            &self.config,
+        );
+        self.session_context = Some(snap.clone());
+        snap
     }
 
     fn reload_memories(&mut self) {
@@ -284,8 +308,13 @@ impl ItGaiApp {
         self.pending_action = None;
         self.is_thinking = true;
         self.live_steps.clear();
-        self.thinking_label = if self.config.has_any_model() {
-            "Checking context…".into()
+        let is_first_turn = self.session_context.is_none();
+        let session_context = self.ensure_session_context();
+        if is_first_turn && self.config.has_any_model() {
+            self.live_steps.push("Captured system snapshot".into());
+        }
+        self.thinking_label = if let Some(m) = self.config.resolve_model(RoutingRole::ReasoningAndFixes) {
+            format!("Thinking ({})…", m.name)
         } else {
             "Checking…".into()
         };
@@ -311,6 +340,7 @@ impl ItGaiApp {
                     session_id,
                     &trimmed,
                     &history,
+                    &session_context,
                     &config,
                     &profile,
                     &memory,
@@ -337,9 +367,10 @@ impl ItGaiApp {
         }
 
         let session_id = self.current_session_id.unwrap_or(0);
+        let session_context = self.ensure_session_context();
         self.is_thinking = true;
         self.live_steps.clear();
-        self.thinking_label = format!("Backing up files & running {}…", pending.action.title);
+        self.thinking_label = format!("Running {}…", pending.action.title);
 
         let config = self.config.clone();
         let profile = self.profile.clone();
@@ -352,7 +383,7 @@ impl ItGaiApp {
             let backups = snapshot_files_in_command(&pending.action.command);
             if !backups.is_empty() {
                 let _ = tx.send(WorkerEvent::ProgressStep(format!(
-                    "Backed up {} file(s) for lossless Undo",
+                    "Backed up {} file(s) for Undo",
                     backups.len()
                 )));
                 repaint_ctx.request_repaint();
@@ -406,6 +437,7 @@ impl ItGaiApp {
                     &pending,
                     &exec_res,
                     logged_id,
+                    &session_context,
                     &config,
                     &profile,
                     &memory,
@@ -455,7 +487,7 @@ impl ItGaiApp {
                 self.pending_undo_plan = Some(plan);
             }
             Err(e) => {
-                self.toast = Some(e.to_string());
+                self.set_toast(e.to_string());
             }
         }
     }
@@ -482,6 +514,7 @@ impl ItGaiApp {
     fn open_saved_conversation(&mut self, session_id: i64) {
         if let Ok(stored) = self.audit_store.load_conversation_messages(session_id) {
             self.current_session_id = Some(session_id);
+            self.session_context = None;
             self.pending_action = None;
             self.messages = stored
                 .into_iter()
@@ -520,7 +553,8 @@ impl ItGaiApp {
                 }
                 WorkerEvent::ProfileRefreshed(p) => {
                     self.profile = p;
-                    self.toast = Some("Profile updated".into());
+                    self.session_context = None;
+                    self.set_toast("Profile updated");
                 }
                 WorkerEvent::LocalScanDone(res) => {
                     self.is_scanning_local = false;
@@ -551,15 +585,14 @@ impl ItGaiApp {
                     self.reload_logs();
                     match res {
                         Ok(report) => {
-                            self.toast = Some(
-                                report
-                                    .failed_step
-                                    .map(|(_, err)| err)
-                                    .unwrap_or(report.summary),
-                            );
+                            let msg = report
+                                .failed_step
+                                .map(|(_, err)| err)
+                                .unwrap_or(report.summary);
+                            self.set_toast(msg);
                         }
                         Err(e) => {
-                            self.toast = Some(format!("Undo error: {}", e));
+                            self.set_toast(format!("Undo error: {}", e));
                         }
                     }
                 }
@@ -585,7 +618,7 @@ impl ItGaiApp {
                             }
                             if agent_resp.memory_updated {
                                 self.reload_memories();
-                                self.toast = Some("Saved to Memory".into());
+                                self.set_toast("Saved to Memory");
                             }
                             if agent_resp.logs_updated {
                                 self.reload_logs();
@@ -762,6 +795,7 @@ impl ItGaiApp {
                     {
                         self.messages.clear();
                         self.current_session_id = None;
+                        self.session_context = None;
                         self.pending_action = None;
                     }
                 }
@@ -847,14 +881,16 @@ impl ItGaiApp {
             }
         });
 
-        if let Some(msg) = self.toast.clone() {
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
+        // Auto-dismissing toast notification (disappears cleanly after 3.5s, no confusing stray X button)
+        if let Some((msg, shown_at)) = self.toast.clone() {
+            let elapsed = shown_at.elapsed();
+            if elapsed >= Duration::from_millis(3500) {
+                self.toast = None;
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(250));
+                ui.add_space(6.0);
                 theme::badge(ui, &msg, theme::GREEN, theme::GREEN_SOFT);
-                if ui.small_button("×").clicked() {
-                    self.toast = None;
-                }
-            });
+            }
         }
     }
 
@@ -886,10 +922,10 @@ impl ItGaiApp {
                         }
                         self.input_text
                             .push_str(&format!("```\n{}\n```", clean));
-                        self.toast = Some("Clipboard attached".into());
+                        self.set_toast("Clipboard attached");
                     }
                     Err(e) => {
-                        self.toast = Some(e.to_string());
+                        self.set_toast(e.to_string());
                     }
                 }
             }
@@ -941,11 +977,14 @@ impl ItGaiApp {
         let mut go_settings = false;
         let mut copy_toast: Option<String> = None;
 
+        let panel_w = ui.available_width().max(200.0);
         ScrollArea::vertical()
             .id_salt("chat_scroll")
+            .auto_shrink([false, false])
             .stick_to_bottom(true)
             .show(ui, |ui| {
-                ui.set_width(ui.available_width());
+                ui.set_width(panel_w);
+                ui.set_max_width(panel_w);
 
                 if self.messages.is_empty() {
                     ui.add_space(28.0);
@@ -1230,39 +1269,29 @@ impl ItGaiApp {
 
                                                 if self.config.technical_mode || is_irreversible {
                                                     ui.add_space(6.0);
-                                                    egui::Frame::new()
-                                                        .fill(theme::BG_INPUT)
-                                                        .corner_radius(CornerRadius::same(6))
-                                                        .inner_margin(Margin::symmetric(10, 7))
-                                                        .show(ui, |ui| {
-                                                            ui.label(
-                                                                RichText::new(&action.command)
-                                                                    .monospace()
-                                                                    .size(11.5)
-                                                                    .color(theme::TEXT_PRIMARY),
-                                                            );
-                                                        });
+                                                    theme::command_box(
+                                                        ui,
+                                                        &format!("act_cmd_{}", idx),
+                                                        &action.command,
+                                                        is_irreversible,
+                                                        &mut copy_toast,
+                                                    );
                                                 } else {
                                                     ui.add_space(4.0);
                                                     egui::CollapsingHeader::new(
-                                                        RichText::new("Command")
+                                                        RichText::new("Terminal command")
                                                             .size(11.5)
                                                             .color(theme::TEXT_MUTED),
                                                     )
                                                     .id_salt(format!("cmd_prev_{}", idx))
                                                     .show(ui, |ui| {
-                                                        egui::Frame::new()
-                                                            .fill(theme::BG_INPUT)
-                                                            .corner_radius(CornerRadius::same(6))
-                                                            .inner_margin(Margin::symmetric(10, 7))
-                                                            .show(ui, |ui| {
-                                                                ui.label(
-                                                                    RichText::new(&action.command)
-                                                                        .monospace()
-                                                                        .size(11.5)
-                                                                        .color(theme::TEXT_PRIMARY),
-                                                                );
-                                                            });
+                                                        theme::command_box(
+                                                            ui,
+                                                            &format!("act_cmd_{}", idx),
+                                                            &action.command,
+                                                            false,
+                                                            &mut copy_toast,
+                                                        );
                                                     });
                                                 }
 
@@ -1337,11 +1366,12 @@ impl ItGaiApp {
                                                         .color(theme::ACCENT),
                                                 );
                                                 if let Some(ref c) = t.command {
-                                                    ui.label(
-                                                        RichText::new(format!("$ {}", c))
-                                                            .monospace()
-                                                            .size(11.2)
-                                                            .color(theme::TEXT_PRIMARY),
+                                                    theme::command_box(
+                                                        ui,
+                                                        &format!("trace_cmd_{}_{}", idx, c.len()),
+                                                        c,
+                                                        false,
+                                                        &mut copy_toast,
                                                     );
                                                 }
                                                 egui::Frame::new()
@@ -1403,7 +1433,7 @@ impl ItGaiApp {
             });
 
         if let Some(t) = copy_toast {
-            self.toast = Some(t);
+            self.set_toast(t);
         }
 
         if go_settings {
@@ -1575,10 +1605,13 @@ impl ItGaiApp {
 
         let mut undo_clicked_id: Option<i64> = None;
 
+        let log_w = ui.available_width().max(200.0);
         ScrollArea::vertical()
             .id_salt("cmd_log_scroll")
+            .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.set_width(ui.available_width());
+                ui.set_width(log_w);
+                ui.set_max_width(log_w);
                 if self.command_logs.is_empty() {
                     ui.add_space(20.0);
                     ui.label(
@@ -1835,10 +1868,13 @@ impl ItGaiApp {
         ui.add_space(8.0);
 
         let filter = self.shell_search.trim().to_lowercase();
+        let sh_w = ui.available_width().max(200.0);
         ScrollArea::vertical()
             .id_salt("shell_hist_scroll")
+            .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.set_width(ui.available_width());
+                ui.set_width(sh_w);
+                ui.set_max_width(sh_w);
                 let mut shown = 0usize;
                 for entry in &self.shell_history.entries {
                     if !filter.is_empty() && !entry.command.to_lowercase().contains(&filter) {
@@ -1944,7 +1980,7 @@ impl ItGaiApp {
                         if self.memory_store.add(entry).is_ok() {
                             self.show_add_memory = false;
                             self.reload_memories();
-                            self.toast = Some("Saved".into());
+                            self.set_toast("Saved");
                         }
                     }
                 });
@@ -2029,7 +2065,8 @@ impl ItGaiApp {
             });
             ui.add_space(6.0);
             if ui.button("Save Cheat Sheet").clicked() && self.config.save().is_ok() {
-                self.toast = Some("Saved".into());
+                self.session_context = None;
+                self.set_toast("Saved");
             }
         });
     }
@@ -2070,7 +2107,7 @@ impl ItGaiApp {
                         );
                         let (clean, _) = redact_secrets(&raw);
                         ctx.copy_text(clean);
-                        self.toast = Some("Copied redacted system report".into());
+                        self.set_toast("Copied redacted system report");
                     }
                 });
             });
@@ -2416,7 +2453,7 @@ impl ItGaiApp {
                                     };
                                 }
                                 let _ = self.config.save();
-                                self.toast = Some("Model updated".into());
+                                self.set_toast("Model updated");
                             }
                             self.editing_model_id = None;
                             self.editing_model_choices.clear();
@@ -2427,7 +2464,7 @@ impl ItGaiApp {
                             }
                             self.config.remove_model(&id);
                             let _ = self.config.save();
-                            self.toast = Some("Model removed".into());
+                            self.set_toast("Model removed");
                         }
                     }
                 });
@@ -2654,7 +2691,7 @@ impl ItGaiApp {
                                 self.new_api_key.clear();
                                 self.new_api_model.clear();
                                 self.fetched_remote_models.clear();
-                                self.toast = Some(format!("Added {}", name));
+                                self.set_toast(format!("Added {}", name));
                             }
                         }
 
@@ -2770,7 +2807,7 @@ impl ItGaiApp {
                                 let _ = self.config.save();
                                 self.new_local_name.clear();
                                 self.new_local_model.clear();
-                                self.toast = Some(format!("Added {}", name));
+                                self.set_toast(format!("Added {}", name));
                             }
                         }
                     }
@@ -2900,8 +2937,8 @@ impl ItGaiApp {
                                 |ui| {
                                     if ui.button("Install").clicked() {
                                         match install_linux_desktop_entry() {
-                                            Ok(_) => self.toast = Some("Shortcut installed".into()),
-                                            Err(e) => self.toast = Some(e.to_string()),
+                                            Ok(_) => self.set_toast("Shortcut installed"),
+                                            Err(e) => self.set_toast(e.to_string()),
                                         }
                                     }
                                 },
@@ -3033,55 +3070,59 @@ fn render_formatted_text(ui: &mut egui::Ui, text: &str, copy_toast: &mut Option<
     let mut in_code = false;
     let mut code_buf = String::new();
     let mut prose_buf = String::new();
+    let mut block_idx = 0usize;
 
     let flush_prose = |ui: &mut egui::Ui, buf: &mut String| {
-        if !buf.trim().is_empty() {
-            let cleaned = buf.replace("**", "");
-            ui.label(
-                RichText::new(cleaned.trim())
-                    .size(13.5)
-                    .color(theme::TEXT_PRIMARY),
-            );
+        let trimmed = buf.trim();
+        if !trimmed.is_empty() {
+            let cleaned = trimmed.replace("**", "");
+            let mut job = LayoutJob::default();
+            job.wrap.max_width = ui.available_width().max(120.0);
+
+            let plain_fmt = TextFormat {
+                font_id: FontId::new(13.5, FontFamily::Proportional),
+                color: theme::TEXT_PRIMARY,
+                ..Default::default()
+            };
+            let code_fmt = TextFormat {
+                font_id: FontId::new(12.2, FontFamily::Monospace),
+                color: Color32::from_rgb(186, 206, 255),
+                background: Color32::from_rgb(24, 29, 44),
+                ..Default::default()
+            };
+
+            // Render inline `backtick` commands in crisp monospace font distinct from prose!
+            for (i, segment) in cleaned.split('`').enumerate() {
+                if segment.is_empty() {
+                    continue;
+                }
+                if i % 2 == 1 {
+                    job.append(&format!(" {} ", segment), 0.0, code_fmt.clone());
+                } else {
+                    job.append(segment, 0.0, plain_fmt.clone());
+                }
+            }
+            ui.add(egui::Label::new(job).wrap());
         }
         buf.clear();
     };
 
-    let flush_code = |ui: &mut egui::Ui, buf: &mut String, copy_toast: &mut Option<String>| {
+    let flush_code = |ui: &mut egui::Ui,
+                      buf: &mut String,
+                      copy_toast: &mut Option<String>,
+                      idx: &mut usize| {
         if !buf.trim().is_empty() {
             let snippet = buf.trim_end().to_string();
-            egui::Frame::new()
-                .fill(theme::BG_SURFACE)
-                .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::symmetric(10, 8))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Copy")
-                                            .size(10.5)
-                                            .color(theme::TEXT_MUTED),
-                                    )
-                                    .fill(Color32::TRANSPARENT)
-                                    .stroke(Stroke::NONE),
-                                )
-                                .clicked()
-                            {
-                                ui.ctx().copy_text(snippet.clone());
-                                *copy_toast = Some("Copied snippet".into());
-                            }
-                        });
-                    });
-                    ui.label(
-                        RichText::new(&snippet)
-                            .monospace()
-                            .size(12.0)
-                            .color(theme::TEXT_PRIMARY),
-                    );
-                });
+            *idx += 1;
+            ui.add_space(4.0);
+            theme::command_box(
+                ui,
+                &format!("msg_code_{}_{}", idx, snippet.len()),
+                &snippet,
+                false,
+                copy_toast,
+            );
+            ui.add_space(4.0);
         }
         buf.clear();
     };
@@ -3089,7 +3130,7 @@ fn render_formatted_text(ui: &mut egui::Ui, text: &str, copy_toast: &mut Option<
     for line in text.lines() {
         if line.trim_start().starts_with("```") {
             if in_code {
-                flush_code(ui, &mut code_buf, copy_toast);
+                flush_code(ui, &mut code_buf, copy_toast, &mut block_idx);
                 in_code = false;
             } else {
                 flush_prose(ui, &mut prose_buf);
@@ -3104,7 +3145,7 @@ fn render_formatted_text(ui: &mut egui::Ui, text: &str, copy_toast: &mut Option<
         }
     }
     if in_code {
-        flush_code(ui, &mut code_buf, copy_toast);
+        flush_code(ui, &mut code_buf, copy_toast, &mut block_idx);
     } else {
         flush_prose(ui, &mut prose_buf);
     }

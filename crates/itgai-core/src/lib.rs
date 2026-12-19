@@ -16,7 +16,8 @@ pub use audit::{
 };
 pub use backup::{restore_file_backups, snapshot_files_in_command, FileBackupRecord};
 pub use claude::{
-    AgentResponse, ChatMessage, ChatRole, ClaudeEngine, CostTracker, PendingAction, ToolTrace,
+    build_initial_context_snapshot, AgentResponse, ChatMessage, ChatRole, ClaudeEngine,
+    CostTracker, PendingAction, ToolTrace,
 };
 pub use config::{
     default_model_for_provider, detect_provider_from_key, AppConfig, ModelEntry, ModelRouting,

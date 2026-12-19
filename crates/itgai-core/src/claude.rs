@@ -79,6 +79,42 @@ pub struct AgentResponse {
     pub cost_delta: CostTracker,
 }
 
+/// Builds the conversation-start system snapshot once (reuses cached HealthPulse so it's instant!).
+pub fn build_initial_context_snapshot(
+    profile: &MachineProfile,
+    pulse: &tools::HealthPulse,
+    memory: &MemoryStore,
+    audit: &AuditStore,
+    config: &AppConfig,
+) -> String {
+    let mut live_context = String::new();
+    live_context.push_str("## 1. LIVING MACHINE PROFILE & SNAPSHOT\n");
+    live_context.push_str(&profile.to_prompt_context());
+    live_context.push_str(&format!(
+        "- Live health: CPU {:.0}% | RAM {:.1}/{:.1} GB ({:.0}%) | GPU: {} | Disk: {:.1} GB free ({:.0}% used) | Recent critical errors (15m): {}\n",
+        pulse.cpu_pct,
+        pulse.ram_used_gb,
+        pulse.ram_total_gb,
+        pulse.ram_pct,
+        pulse.gpu_summary,
+        pulse.disk_free_gb,
+        pulse.disk_used_pct,
+        pulse.recent_error_count
+    ));
+    live_context.push_str("\n## 2. MACHINE MEMORY LEDGER\n");
+    live_context.push_str(&memory.to_prompt_context(25));
+    live_context.push_str("\n## 3. RECENT IT gAI COMMAND & ACTION LOG\n");
+    live_context.push_str(&audit.recent_actions_prompt_context(15));
+    live_context.push_str("\n## 4. USER'S RECENT TERMINAL HISTORY (Redacted)\n");
+    live_context.push_str(&shell_history_prompt_context(15, config.redaction_enabled));
+    if !config.team_cheat_sheet.trim().is_empty() {
+        live_context.push_str("\n## 5. CHEAT SHEET\n");
+        live_context.push_str(config.team_cheat_sheet.trim());
+        live_context.push('\n');
+    }
+    live_context
+}
+
 pub struct ClaudeEngine {
     client: Client,
 }
@@ -140,6 +176,7 @@ impl ClaudeEngine {
         session_id: i64,
         user_input: &str,
         history: &[ChatMessage],
+        session_context: &str,
         config: &AppConfig,
         profile: &MachineProfile,
         memory: &MemoryStore,
@@ -191,11 +228,12 @@ impl ClaudeEngine {
 
         let mut last_err = String::new();
         for model in candidates {
-            on_progress(format!("Checking context & asking {}…", model.name));
+            on_progress(format!("Thinking ({})…", model.name));
             match self.run_agent_loop(
                 session_id,
                 &model,
                 turns.clone(),
+                session_context,
                 config,
                 profile,
                 memory,
@@ -225,6 +263,7 @@ impl ClaudeEngine {
         pending: &PendingAction,
         result: &ActionExecutionResult,
         logged_action_id: i64,
+        session_context: &str,
         config: &AppConfig,
         profile: &MachineProfile,
         memory: &MemoryStore,
@@ -303,6 +342,7 @@ impl ClaudeEngine {
             session_id,
             model,
             turns,
+            session_context,
             config,
             profile,
             memory,
@@ -328,6 +368,7 @@ impl ClaudeEngine {
         session_id: i64,
         model: &ModelEntry,
         mut turns: Vec<TurnItem>,
+        session_context: &str,
         config: &AppConfig,
         profile: &MachineProfile,
         memory: &MemoryStore,
@@ -341,7 +382,7 @@ impl ClaudeEngine {
         on_progress: &dyn Fn(String),
     ) -> Result<AgentResponse> {
         let mut cost = CostTracker::default();
-        let (static_system, live_context) = build_system_prompts(profile, memory, audit, config);
+        let static_system = build_static_system_prompt(config);
         let model_display = format!("{} ({})", model.name, model.provider.label());
 
         for _step in 0..8 {
@@ -349,7 +390,7 @@ impl ClaudeEngine {
                 &self.client,
                 model,
                 &static_system,
-                &live_context,
+                session_context,
                 &turns,
                 true,
                 config.extended_thinking,
@@ -560,17 +601,18 @@ impl ClaudeEngine {
                 let step_label = match call.name.as_str() {
                     "run_terminal_readonly" => call.input["reason"]
                         .as_str()
-                        .map(|r| format!("Checking: {}", r))
+                        .map(|r| format!("Running: {}", r))
                         .unwrap_or_else(|| "Running read-only terminal check…".into()),
+                    "refresh_live_context" => "Refreshing system snapshot…".into(),
                     "find_files" => "Searching files…".into(),
-                    "read_terminal_history" => "Checking recent terminal history…".into(),
+                    "read_terminal_history" => "Reading terminal history…".into(),
                     "search_memory" => "Checking Machine Memory…".into(),
                     "save_memory" => "Saving to Machine Memory…".into(),
                     _ => format!("Running {}…", call.name),
                 };
                 on_progress(step_label);
                 let (raw_output, summary, cmd_opt, new_files, mem_changed, did_log) =
-                    execute_auto_tool(session_id, &call.name, &call.input, memory, audit, config);
+                    execute_auto_tool(session_id, &call.name, &call.input, profile, memory, audit, config);
                 if !new_files.is_empty() {
                     file_matches.extend(new_files);
                 }
@@ -881,11 +923,24 @@ fn execute_auto_tool(
     session_id: i64,
     name: &str,
     input: &Value,
+    profile: &MachineProfile,
     memory: &MemoryStore,
     audit: &AuditStore,
     config: &AppConfig,
 ) -> (String, String, Option<String>, Vec<FileMatch>, bool, bool) {
     match name {
+        "refresh_live_context" => {
+            let pulse = tools::sample_health_pulse();
+            let snap = build_initial_context_snapshot(profile, &pulse, memory, audit, config);
+            (
+                snap,
+                "Refreshed live system snapshot & memory".into(),
+                None,
+                Vec::new(),
+                false,
+                false,
+            )
+        }
         "run_terminal_readonly" => {
             let cmd = input["command"].as_str().unwrap_or("").trim();
             let reason = input["reason"]
@@ -1059,58 +1114,25 @@ fn execute_auto_tool(
     }
 }
 
-fn build_system_prompts(
-    profile: &MachineProfile,
-    memory: &MemoryStore,
-    audit: &AuditStore,
-    config: &AppConfig,
-) -> (String, String) {
+fn build_static_system_prompt(config: &AppConfig) -> String {
     let style_rule = if config.technical_mode {
         "LANGUAGE MODE: TECHNICAL.\n- Be concise, direct, zero filler. Include exact commands, service names, and paths."
     } else {
         "LANGUAGE MODE: PLAIN ENGLISH (DEFAULT).\n- Be crisp, calm, and jargon-free. Zero filler phrases or fluff.\n- Lead with what happened and the next step in 1–3 short sentences."
     };
 
-    let static_rules = format!(
+    format!(
         "You are IT gAI, a sharp desktop IT technician living directly on the user's computer.\n\
          {}\n\
          CORE WORKFLOW:\n\
-         1. CHECK CURRENT CONTEXT FIRST — ALWAYS: Review the Living Machine Profile (especially immutable OS rules like Bluefin/Silverblue!), live CPU/RAM/GPU/Disk health, Machine Memory, Recent IT gAI Command Log, and User Terminal History below.\n\
+         1. USE YOUR SESSION CONTEXT: The user's Machine Profile (including immutable OS rules like Bluefin/Silverblue!), live health, Machine Memory, recent Command Log, and terminal history were captured at the start of this chat. Only call `refresh_live_context` if the user switches to a brand-new topic or you need fresher live metrics.\n\
          2. INVESTIGATE DIRECTLY IN THE TERMINAL: Use `run_terminal_readonly` to run ANY strictly read-only command directly (`journalctl`, `dmesg`, `lspci -k`, `wpctl`, `nmcli`, `gsettings get`, `flatpak list`, `cat` configs, PowerShell `Get-*`, etc.) and read the output immediately. Always give a clear 1-line `reason`.\n\
          3. REASON BEFORE CONCLUDING: Verify causes with read-only checks before suggesting fixes.\n\
-         4. PROPOSING CHANGES (`propose_action`):\n\
+         4. FORMATTING COMMANDS: Wrap inline terminal commands in backticks (`` `cmd` ``), and put any command the user might want to copy into its own fenced code block (```bash ... ```).\n\
+         5. PROPOSING CHANGES (`propose_action`):\n\
             - If reversible, set `reversibility: \"reversible\"` and ALWAYS provide an exact runnable `undo_command`.\n\
             - If irreversible or severe loss (permanent deletes, `rm -rf`, wiping disks, breaking boot/OS), set `reversibility: \"irreversible\"` and `severity: \"severe\"` or `\"catastrophic\"`, and write a blunt, plain-English `consequence_plain` explaining exactly what happens the moment it runs.\n\
-         5. SAVE LASTING FIXES: Call `save_memory` when a lasting workaround or setting is applied.",
+         6. SAVE LASTING FIXES: Call `save_memory` when a lasting workaround or setting is applied.",
         style_rule
-    );
-
-    let pulse = tools::sample_health_pulse();
-    let mut live_context = String::new();
-    live_context.push_str("## 1. LIVING MACHINE PROFILE & LIVE HEALTH\n");
-    live_context.push_str(&profile.to_prompt_context());
-    live_context.push_str(&format!(
-        "- Live right now: CPU {:.0}% | RAM {:.1}/{:.1} GB ({:.0}%) | GPU: {} | Disk: {:.1} GB free ({:.0}% used) | Recent critical errors (15m): {}\n",
-        pulse.cpu_pct,
-        pulse.ram_used_gb,
-        pulse.ram_total_gb,
-        pulse.ram_pct,
-        pulse.gpu_summary,
-        pulse.disk_free_gb,
-        pulse.disk_used_pct,
-        pulse.recent_error_count
-    ));
-    live_context.push_str("\n## 2. MACHINE MEMORY LEDGER\n");
-    live_context.push_str(&memory.to_prompt_context(25));
-    live_context.push_str("\n## 3. RECENT IT gAI COMMAND & ACTION LOG\n");
-    live_context.push_str(&audit.recent_actions_prompt_context(15));
-    live_context.push_str("\n## 4. USER'S RECENT TERMINAL HISTORY (Redacted)\n");
-    live_context.push_str(&shell_history_prompt_context(15, config.redaction_enabled));
-    if !config.team_cheat_sheet.trim().is_empty() {
-        live_context.push_str("\n## 5. CHEAT SHEET\n");
-        live_context.push_str(config.team_cheat_sheet.trim());
-        live_context.push('\n');
-    }
-
-    (static_rules, live_context)
+    )
 }

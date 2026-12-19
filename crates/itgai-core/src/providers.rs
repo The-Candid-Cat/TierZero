@@ -678,6 +678,11 @@ fn tool_specs() -> Vec<(&'static str, &'static str, Value)> {
             }),
         ),
         (
+            "refresh_live_context",
+            "Refreshes the live machine snapshot (CPU/RAM/GPU/Disk health, latest Machine Memory, recent IT gAI Command Log, and recent user terminal history). Call this ONLY if the conversation shifts to a new topic or you suspect system state changed since the chat started.",
+            json!({ "type": "object", "properties": {} }),
+        ),
+        (
             "read_clipboard",
             "Reads the user's current clipboard text (secrets redacted).",
             json!({ "type": "object", "properties": {} }),

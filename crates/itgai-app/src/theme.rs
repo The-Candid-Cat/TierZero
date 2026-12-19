@@ -57,6 +57,7 @@ pub fn apply_theme(ctx: &egui::Context) {
     ctx.set_visuals(visuals);
 
     let mut style = (*ctx.style()).clone();
+    style.wrap_mode = Some(egui::TextWrapMode::Wrap);
     style.spacing.item_spacing = Vec2::new(8.0, 8.0);
     style.spacing.button_padding = Vec2::new(11.0, 6.0);
     style.spacing.window_margin = Margin::same(12);
@@ -136,6 +137,68 @@ pub fn card_frame(fill: Color32) -> egui::Frame {
         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::symmetric(14, 12))
+}
+
+/// Renders a distinct, selectable, copyable terminal-command box in monospace font
+/// that never overflows or stretches the window width.
+pub fn command_box(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    command: &str,
+    danger: bool,
+    copy_toast: &mut Option<String>,
+) {
+    let border = if danger { RED } else { BORDER_SUBTLE };
+    egui::Frame::new()
+        .fill(Color32::from_rgb(10, 12, 18))
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            let max_w = ui.available_width().max(100.0);
+            ui.set_max_width(max_w);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("TERMINAL")
+                        .size(10.0)
+                        .strong()
+                        .color(if danger { RED } else { TEXT_MUTED }),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Copy")
+                                    .size(10.5)
+                                    .color(ACCENT),
+                            )
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE),
+                        )
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(command.to_string());
+                        *copy_toast = Some("Copied command".into());
+                    }
+                });
+            });
+            ui.add_space(2.0);
+            let mut readonly = command.to_string();
+            ui.add(
+                egui::TextEdit::multiline(&mut readonly)
+                    .id(ui.make_persistent_id(id_salt))
+                    .frame(false)
+                    .font(FontId::new(12.0, FontFamily::Monospace))
+                    .text_color(if danger {
+                        Color32::from_rgb(255, 210, 210)
+                    } else {
+                        Color32::from_rgb(186, 206, 255)
+                    })
+                    .desired_rows(1)
+                    .desired_width(f32::INFINITY)
+                    .interactive(true),
+            );
+        });
 }
 
 pub fn input_frame() -> egui::Frame {
