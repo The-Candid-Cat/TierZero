@@ -131,17 +131,17 @@ pub fn resolve_local_v1_url(stored_url: &str) -> String {
     }
 }
 
-/// Fetches live Gemini model IDs for a given Gemini API key (optional UI helper).
+/// Fetches live Gemini model IDs for a given Gemini API key (supports both AIza and AQ. keys).
 pub fn fetch_gemini_models(api_key: &str) -> Vec<String> {
     let client = Client::builder()
-        .timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(6))
         .build()
         .unwrap_or_else(|_| Client::new());
-    let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models?key={}",
-        api_key.trim()
-    );
-    let Ok(resp) = client.get(&url).send() else {
+    let Ok(resp) = client
+        .get("https://generativelanguage.googleapis.com/v1beta/models")
+        .header("x-goog-api-key", api_key.trim())
+        .send()
+    else {
         return Vec::new();
     };
     let Ok(val) = resp.json::<Value>() else {

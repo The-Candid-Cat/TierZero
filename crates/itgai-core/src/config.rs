@@ -75,12 +75,22 @@ pub fn detect_provider_from_key(key: &str) -> (ProviderKind, &'static str) {
     let k = key.trim();
     if k.starts_with("sk-ant-") {
         (ProviderKind::Anthropic, DEFAULT_CLAUDE_MODEL)
-    } else if k.starts_with("AIza") {
+    } else if k.starts_with("AIza") || k.starts_with("AQ.") {
         (ProviderKind::Gemini, DEFAULT_GEMINI_MODEL)
     } else if k.starts_with("sk-or-") {
         (ProviderKind::OpenRouter, DEFAULT_OPENROUTER_MODEL)
     } else {
         (ProviderKind::OpenAi, DEFAULT_OPENAI_MODEL)
+    }
+}
+
+pub fn default_model_for_provider(provider: ProviderKind) -> &'static str {
+    match provider {
+        ProviderKind::Anthropic => DEFAULT_CLAUDE_MODEL,
+        ProviderKind::Gemini => DEFAULT_GEMINI_MODEL,
+        ProviderKind::OpenRouter => DEFAULT_OPENROUTER_MODEL,
+        ProviderKind::OpenAi => DEFAULT_OPENAI_MODEL,
+        ProviderKind::LocalOpenAi => "",
     }
 }
 
@@ -269,6 +279,7 @@ mod tests {
     fn detects_providers_from_api_key_prefixes() {
         assert_eq!(detect_provider_from_key("sk-ant-api03-abc").0, ProviderKind::Anthropic);
         assert_eq!(detect_provider_from_key("AIzaSyAbc123").0, ProviderKind::Gemini);
+        assert_eq!(detect_provider_from_key("AQ.Ab8RN6xyz123").0, ProviderKind::Gemini);
         assert_eq!(detect_provider_from_key("sk-or-v1-abc").0, ProviderKind::OpenRouter);
         assert_eq!(detect_provider_from_key("sk-proj-abc").0, ProviderKind::OpenAi);
     }

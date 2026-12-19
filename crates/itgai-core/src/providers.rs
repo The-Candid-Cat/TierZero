@@ -315,13 +315,13 @@ fn call_gemini(
 
     let model_id = model.model_name.trim().trim_start_matches("models/");
     let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
-        model_id,
-        model.api_key.trim()
+        "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
+        model_id
     );
 
     let resp = client
         .post(&url)
+        .header("x-goog-api-key", model.api_key.trim())
         .header("content-type", "application/json")
         .json(&body)
         .send()?;

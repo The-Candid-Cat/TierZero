@@ -17,7 +17,8 @@ pub use claude::{
     AgentResponse, ChatMessage, ChatRole, ClaudeEngine, CostTracker, PendingAction, ToolTrace,
 };
 pub use config::{
-    detect_provider_from_key, AppConfig, ModelEntry, ModelRouting, ProviderKind, RoutingRole,
+    default_model_for_provider, detect_provider_from_key, AppConfig, ModelEntry, ModelRouting,
+    ProviderKind, RoutingRole,
 };
 pub use local_models::{discover_local_models, fetch_gemini_models, LocalDiscoveryResult};
 pub use memory::{MemoryEntry, MemoryStore};

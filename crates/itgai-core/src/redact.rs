@@ -28,8 +28,9 @@ static PATTERNS: LazyLock<Vec<SecretPattern>> = LazyLock::new(|| {
         ),
         // AWS Access Key IDs
         (r"\bAKIA[0-9A-Z]{16}\b", "[REDACTED_AWS_KEY]"),
-        // Google API keys
+        // Google API keys (legacy AIza and 2026 AQ. auth keys)
         (r"\bAIza[0-9A-Za-z\-_]{30,}\b", "[REDACTED_GOOGLE_KEY]"),
+        (r"\bAQ\.[0-9A-Za-z\-_.]{20,}\b", "[REDACTED_GOOGLE_KEY]"),
         // Slack tokens
         (
             r"\bxox[baprs]-[0-9A-Za-z\-]{10,}\b",

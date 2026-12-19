@@ -2,12 +2,12 @@ use crate::theme;
 use egui::{Color32, CornerRadius, Margin, RichText, ScrollArea, Stroke, Vec2, ViewportCommand};
 use itgai_core::memory::NewMemoryEntry;
 use itgai_core::{
-    detect_provider_from_key, discover_local_models, execute_approved_action, fetch_gemini_models,
-    load_shell_history, open_path_in_file_manager, read_clipboard_text, redact_secrets,
-    AgentResponse, AppConfig, AuditStore, ChatMessage, ChatRole, ClaudeEngine, CommandLogEntry,
-    ConversationSummary, CostTracker, HealthPulse, LocalDiscoveryResult, MachineProfile,
-    MemoryEntry, MemoryStore, ModelEntry, NewCommandLog, PendingAction, ProviderKind, RoutingRole,
-    ShellHistoryReport, UndoPlan, UndoRunReport,
+    default_model_for_provider, detect_provider_from_key, discover_local_models,
+    execute_approved_action, fetch_gemini_models, load_shell_history, open_path_in_file_manager,
+    read_clipboard_text, redact_secrets, AgentResponse, AppConfig, AuditStore, ChatMessage,
+    ChatRole, ClaudeEngine, CommandLogEntry, ConversationSummary, CostTracker, HealthPulse,
+    LocalDiscoveryResult, MachineProfile, MemoryEntry, MemoryStore, ModelEntry, NewCommandLog,
+    PendingAction, ProviderKind, RoutingRole, ShellHistoryReport, UndoPlan, UndoRunReport,
 };
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
@@ -85,6 +85,7 @@ pub struct ItGaiApp {
     add_model_tab: AddModelTab,
     new_api_name: String,
     new_api_key: String,
+    new_api_provider: ProviderKind,
     new_api_model: String,
     show_api_key: bool,
     fetched_remote_models: Vec<String>,
@@ -179,6 +180,7 @@ impl ItGaiApp {
             add_model_tab: AddModelTab::ApiKey,
             new_api_name: String::new(),
             new_api_key: String::new(),
+            new_api_provider: ProviderKind::Gemini,
             new_api_model: String::new(),
             show_api_key: false,
             fetched_remote_models: Vec::new(),
@@ -2134,11 +2136,10 @@ impl ItGaiApp {
                                     )
                                     .changed();
                                     if changed && !self.new_api_key.trim().is_empty() {
-                                        let (_, default_model) =
+                                        let (prov, default_model) =
                                             detect_provider_from_key(&self.new_api_key);
-                                        if self.new_api_model.trim().is_empty() {
-                                            self.new_api_model = default_model.to_string();
-                                        }
+                                        self.new_api_provider = prov;
+                                        self.new_api_model = default_model.to_string();
                                     }
                                 });
                                 if ui
@@ -2149,35 +2150,45 @@ impl ItGaiApp {
                                 }
                             });
 
-                            if !self.new_api_key.trim().is_empty() {
-                                let (prov, default_model) =
-                                    detect_provider_from_key(&self.new_api_key);
-                                ui.add_space(4.0);
-                                ui.horizontal(|ui| {
-                                    theme::badge(
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                for prov in [
+                                    ProviderKind::Gemini,
+                                    ProviderKind::Anthropic,
+                                    ProviderKind::OpenAi,
+                                    ProviderKind::OpenRouter,
+                                ] {
+                                    if theme::header_pill(
                                         ui,
-                                        &format!("Detected: {}", prov.label()),
+                                        prov.label(),
+                                        self.new_api_provider == prov,
                                         theme::GREEN,
                                         theme::GREEN_SOFT,
-                                    );
-                                    if prov == ProviderKind::Gemini {
-                                        if ui.small_button("Fetch models").clicked() {
-                                            let key = self.new_api_key.clone();
-                                            let tx = self.tx.clone();
-                                            let rctx = ctx.clone();
-                                            thread::spawn(move || {
-                                                let list = fetch_gemini_models(&key);
-                                                let _ =
-                                                    tx.send(WorkerEvent::RemoteModelsFetched(list));
-                                                rctx.request_repaint();
-                                            });
-                                        }
+                                    )
+                                    .clicked()
+                                    {
+                                        self.new_api_provider = prov;
+                                        self.new_api_model =
+                                            default_model_for_provider(prov).to_string();
+                                        self.fetched_remote_models.clear();
                                     }
-                                    if self.new_api_model.trim().is_empty() {
-                                        self.new_api_model = default_model.to_string();
+                                }
+                                if self.new_api_provider == ProviderKind::Gemini
+                                    && !self.new_api_key.trim().is_empty()
+                                {
+                                    if ui.small_button("Fetch models").clicked() {
+                                        let key = self.new_api_key.clone();
+                                        let tx = self.tx.clone();
+                                        let rctx = ctx.clone();
+                                        thread::spawn(move || {
+                                            let list = fetch_gemini_models(&key);
+                                            let _ =
+                                                tx.send(WorkerEvent::RemoteModelsFetched(list));
+                                            rctx.request_repaint();
+                                        });
                                     }
-                                });
-                            }
+                                }
+                            });
 
                             ui.add_space(6.0);
                             theme::input_frame().show(ui, |ui| {
@@ -2185,7 +2196,7 @@ impl ItGaiApp {
                                     ui,
                                     "add_api_model",
                                     &mut self.new_api_model,
-                                    "Model ID (auto-filled from key, editable)",
+                                    "Model ID (auto-filled, editable)",
                                     None,
                                     false,
                                 );
@@ -2210,15 +2221,14 @@ impl ItGaiApp {
                             )
                             .fill(theme::ACCENT);
                             if ui.add(add_btn).clicked() && !self.new_api_key.trim().is_empty() {
-                                let (prov, default_model) =
-                                    detect_provider_from_key(&self.new_api_key);
+                                let prov = self.new_api_provider;
                                 let name = if self.new_api_name.trim().is_empty() {
                                     prov.label().to_string()
                                 } else {
                                     self.new_api_name.trim().to_string()
                                 };
                                 let model_name = if self.new_api_model.trim().is_empty() {
-                                    default_model.to_string()
+                                    default_model_for_provider(prov).to_string()
                                 } else {
                                     self.new_api_model.trim().to_string()
                                 };
