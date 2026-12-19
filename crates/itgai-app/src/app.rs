@@ -40,8 +40,8 @@ enum AddModelTab {
 }
 
 enum WorkerEvent {
-    ProgressStep(String),
-    AgentDone(Result<AgentResponse, String>),
+    ProgressStep(u64, String),
+    AgentDone(u64, Result<AgentResponse, String>),
     UndoDone(Result<UndoRunReport, String>),
     ProfileRefreshed(MachineProfile),
     PulseUpdate(HealthPulse),
@@ -82,7 +82,9 @@ pub struct ItGaiApp {
     session_context: Option<String>,
     messages: Vec<ChatMessage>,
     input_text: String,
+    focus_command_bar: bool,
     pending_action: Option<PendingAction>,
+    active_run_id: u64,
     is_thinking: bool,
     thinking_label: String,
     live_steps: Vec<String>,
@@ -191,7 +193,9 @@ impl ItGaiApp {
             session_context: None,
             messages: Vec::new(),
             input_text: String::new(),
+            focus_command_bar: true,
             pending_action: None,
+            active_run_id: 0,
             is_thinking: false,
             thinking_label: String::new(),
             live_steps: Vec::new(),
@@ -306,6 +310,8 @@ impl ItGaiApp {
             redactions_count: 0,
         });
         self.pending_action = None;
+        self.active_run_id = self.active_run_id.wrapping_add(1);
+        let run_id = self.active_run_id;
         self.is_thinking = true;
         self.live_steps.clear();
         let is_first_turn = self.session_context.is_none();
@@ -332,7 +338,7 @@ impl ItGaiApp {
             let progress_tx = tx.clone();
             let progress_ctx = repaint_ctx.clone();
             let on_progress = move |step: String| {
-                let _ = progress_tx.send(WorkerEvent::ProgressStep(step));
+                let _ = progress_tx.send(WorkerEvent::ProgressStep(run_id, step));
                 progress_ctx.request_repaint();
             };
             let res = engine
@@ -348,26 +354,42 @@ impl ItGaiApp {
                     &on_progress,
                 )
                 .map_err(|e| e.to_string());
-            let _ = tx.send(WorkerEvent::AgentDone(res));
+            let _ = tx.send(WorkerEvent::AgentDone(run_id, res));
             repaint_ctx.request_repaint();
         });
     }
 
+    fn stop_active_run(&mut self) {
+        if self.is_thinking {
+            self.active_run_id = self.active_run_id.wrapping_add(1);
+            self.is_thinking = false;
+            self.thinking_label.clear();
+            self.live_steps.clear();
+            self.set_toast("Stopped");
+        }
+    }
+
     fn approve_pending_action(&mut self, ctx: &egui::Context) {
-        let Some(pending) = self.pending_action.take() else {
+        let Some(mut pending) = self.pending_action.take() else {
             return;
         };
+        // Pick up any inline command edits the user made right inside the TERMINAL box!
         if let Some(last) = self
             .messages
             .iter_mut()
             .rev()
             .find(|m| m.proposed_action.is_some())
         {
+            if let Some(ref edited) = last.proposed_action {
+                pending.action.command = edited.command.clone();
+            }
             last.action_status = Some("approved".into());
         }
 
         let session_id = self.current_session_id.unwrap_or(0);
         let session_context = self.ensure_session_context();
+        self.active_run_id = self.active_run_id.wrapping_add(1);
+        let run_id = self.active_run_id;
         self.is_thinking = true;
         self.live_steps.clear();
         self.thinking_label = format!("Running {}…", pending.action.title);
@@ -382,16 +404,16 @@ impl ItGaiApp {
         thread::spawn(move || {
             let backups = snapshot_files_in_command(&pending.action.command);
             if !backups.is_empty() {
-                let _ = tx.send(WorkerEvent::ProgressStep(format!(
-                    "Backed up {} file(s) for Undo",
-                    backups.len()
-                )));
+                let _ = tx.send(WorkerEvent::ProgressStep(
+                    run_id,
+                    format!("Backed up {} file(s) for Undo", backups.len()),
+                ));
                 repaint_ctx.request_repaint();
             }
-            let _ = tx.send(WorkerEvent::ProgressStep(format!(
-                "Executing: {}",
-                pending.action.title
-            )));
+            let _ = tx.send(WorkerEvent::ProgressStep(
+                run_id,
+                format!("Executing: {}", pending.action.title),
+            ));
             repaint_ctx.request_repaint();
 
             let exec_res = execute_approved_action(&pending.action);
@@ -428,7 +450,7 @@ impl ItGaiApp {
             let progress_tx = tx.clone();
             let progress_ctx = repaint_ctx.clone();
             let on_progress = move |step: String| {
-                let _ = progress_tx.send(WorkerEvent::ProgressStep(step));
+                let _ = progress_tx.send(WorkerEvent::ProgressStep(run_id, step));
                 progress_ctx.request_repaint();
             };
             let res = engine
@@ -445,7 +467,7 @@ impl ItGaiApp {
                     &on_progress,
                 )
                 .map_err(|e| e.to_string());
-            let _ = tx.send(WorkerEvent::AgentDone(res));
+            let _ = tx.send(WorkerEvent::AgentDone(run_id, res));
             repaint_ctx.request_repaint();
         });
     }
@@ -542,11 +564,13 @@ impl ItGaiApp {
     fn poll_events(&mut self) {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
-                WorkerEvent::ProgressStep(step) => {
-                    if !self.thinking_label.is_empty() && self.thinking_label != step {
-                        self.live_steps.push(std::mem::take(&mut self.thinking_label));
+                WorkerEvent::ProgressStep(run_id, step) => {
+                    if run_id == self.active_run_id && self.is_thinking {
+                        if !self.thinking_label.is_empty() && self.thinking_label != step {
+                            self.live_steps.push(std::mem::take(&mut self.thinking_label));
+                        }
+                        self.thinking_label = step;
                     }
-                    self.thinking_label = step;
                 }
                 WorkerEvent::PulseUpdate(p) => {
                     self.pulse = p;
@@ -596,7 +620,10 @@ impl ItGaiApp {
                         }
                     }
                 }
-                WorkerEvent::AgentDone(res) => {
+                WorkerEvent::AgentDone(run_id, res) => {
+                    if run_id != self.active_run_id {
+                        continue;
+                    }
                     self.is_thinking = false;
                     self.thinking_label.clear();
                     self.live_steps.clear();
@@ -726,7 +753,18 @@ impl ItGaiApp {
                     .color(theme::TEXT_PRIMARY),
             );
 
-            if self.config.has_any_model() {
+            if self.is_thinking {
+                let stop_btn = egui::Button::new(
+                    RichText::new("Stop").size(11.0).strong().color(theme::RED),
+                )
+                .fill(theme::RED_SOFT)
+                .stroke(Stroke::new(1.0_f32, theme::RED))
+                .corner_radius(CornerRadius::same(6))
+                .min_size(Vec2::new(0.0, 22.0));
+                if ui.add(stop_btn).clicked() {
+                    self.stop_active_run();
+                }
+            } else if self.config.has_any_model() {
                 if self.cost.estimated_usd > 0.0 {
                     theme::badge(ui, &self.cost.display_cents(), theme::ACCENT, theme::ACCENT_SOFT);
                 } else if let Some(primary) = self.config.resolve_model(RoutingRole::ReasoningAndFixes) {
@@ -789,14 +827,15 @@ impl ItGaiApp {
                 }
 
                 if !self.messages.is_empty() && self.tab == ActiveTab::Ask {
-                    if theme::header_pill(ui, "New", false, theme::TEXT_PRIMARY, theme::BG_CARD)
-                        .on_hover_text("New chat")
+                    if theme::header_pill(ui, "Home", false, theme::TEXT_PRIMARY, theme::BG_CARD)
+                        .on_hover_text("Back to Workbench (Ctrl+N)")
                         .clicked()
                     {
                         self.messages.clear();
                         self.current_session_id = None;
                         self.session_context = None;
                         self.pending_action = None;
+                        self.focus_command_bar = true;
                     }
                 }
             });
@@ -804,47 +843,11 @@ impl ItGaiApp {
 
         ui.add_space(6.0);
 
-        // Row 2: Scannable visual stat chips (CPU · RAM · Disk · GPU)
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            theme::stat_chip(
-                ui,
-                "CPU",
-                &format!("{:.0}%", self.pulse.cpu_pct),
-                self.pulse.cpu_pct > 85.0,
-            );
-            theme::stat_chip(
-                ui,
-                "RAM",
-                &format!("{:.0}%", self.pulse.ram_pct),
-                self.pulse.ram_pct > 85.0,
-            );
-            theme::stat_chip(
-                ui,
-                "Disk",
-                &format!("{:.0}%", self.pulse.disk_used_pct),
-                self.pulse.disk_used_pct > 90.0,
-            );
-            if self.pulse.gpu_short != "n/a" {
-                theme::stat_chip(ui, "GPU", &self.pulse.gpu_short, false);
-            }
-            if self.pulse.recent_error_count > 0 {
-                theme::badge(
-                    ui,
-                    &format!("{} alert", self.pulse.recent_error_count),
-                    theme::RED,
-                    theme::RED_SOFT,
-                );
-            }
-        });
-
-        ui.add_space(6.0);
-
-        // Row 3: Clean borderless underline tab bar
+        // Row 2: Clean flat underline nav bar
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             let tabs = [
-                (ActiveTab::Ask, "Ask".to_string()),
+                (ActiveTab::Ask, "Home".to_string()),
                 (
                     ActiveTab::Logs,
                     if self.command_logs.is_empty() {
@@ -881,6 +884,22 @@ impl ItGaiApp {
             }
         });
 
+        // Quiet single-line telemetry only when inside an active investigation (Home shows the Bento Grid)
+        if self.tab == ActiveTab::Ask && !self.messages.is_empty() {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "CPU {:.0}%  ·  RAM {:.0}%  ·  Disk {:.0}%  ·  GPU {}",
+                    self.pulse.cpu_pct,
+                    self.pulse.ram_pct,
+                    self.pulse.disk_used_pct,
+                    self.pulse.gpu_short
+                ))
+                .size(11.0)
+                .color(theme::TEXT_MUTED),
+            );
+        }
+
         // Auto-dismissing toast notification (disappears cleanly after 3.5s, no confusing stray X button)
         if let Some((msg, shown_at)) = self.toast.clone() {
             let elapsed = shown_at.elapsed();
@@ -894,17 +913,21 @@ impl ItGaiApp {
         }
     }
 
-    fn render_composer(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+    fn render_command_bar(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, is_home_palette: bool) {
         let mut to_send: Option<String> = None;
 
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
 
-            let clip_btn = egui::Button::new(RichText::new("+ Clip").size(12.0).color(theme::TEXT_SECONDARY))
-                .fill(theme::BG_CARD)
-                .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-                .corner_radius(CornerRadius::same(9))
-                .min_size(Vec2::new(54.0, 38.0));
+            let clip_btn = egui::Button::new(
+                RichText::new("+ Clip")
+                    .size(11.8)
+                    .color(theme::TEXT_SECONDARY),
+            )
+            .fill(theme::BG_CARD)
+            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+            .corner_radius(CornerRadius::same(9))
+            .min_size(Vec2::new(52.0, 38.0));
             if ui
                 .add(clip_btn)
                 .on_hover_text("Attach copied error (secrets scrubbed)")
@@ -920,8 +943,7 @@ impl ItGaiApp {
                         if !self.input_text.is_empty() {
                             self.input_text.push('\n');
                         }
-                        self.input_text
-                            .push_str(&format!("```\n{}\n```", clean));
+                        self.input_text.push_str(&format!("```\n{}\n```", clean));
                         self.set_toast("Clipboard attached");
                     }
                     Err(e) => {
@@ -930,38 +952,81 @@ impl ItGaiApp {
                 }
             }
 
-            let box_w = (ui.available_width() - 68.0).max(120.0);
-            theme::input_frame().show(ui, |ui| {
-                ui.set_width(box_w - 24.0);
-                let resp = theme::clean_text_edit(
-                    ui,
-                    "composer_input",
-                    &mut self.input_text,
-                    "Ask anything…",
-                    Some(1),
-                    false,
-                );
-                let enter_pressed = resp.has_focus()
-                    && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
-                if enter_pressed {
-                    if self.input_text.ends_with('\n') {
-                        self.input_text.pop();
+            let box_w = (ui.available_width() - 66.0).max(120.0);
+            let input_id = if is_home_palette {
+                "workbench_command_input"
+            } else {
+                "followup_command_input"
+            };
+            let placeholder = if is_home_palette {
+                "What's broken or what do you need done? (Ctrl+K)"
+            } else {
+                "Follow up or ask next step…"
+            };
+
+            egui::Frame::new()
+                .fill(theme::BG_INPUT)
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    if is_home_palette {
+                        theme::BORDER_STRONG
+                    } else {
+                        theme::BORDER_SUBTLE
+                    },
+                ))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(12, 9))
+                .show(ui, |ui| {
+                    ui.set_width((box_w - 24.0).max(80.0));
+                    let resp = theme::clean_text_edit(
+                        ui,
+                        input_id,
+                        &mut self.input_text,
+                        placeholder,
+                        Some(1),
+                        false,
+                    );
+                    if self.focus_command_bar {
+                        resp.request_focus();
+                        self.focus_command_bar = false;
                     }
+                    let enter_pressed = resp.has_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
+                    if enter_pressed {
+                        if self.input_text.ends_with('\n') {
+                            self.input_text.pop();
+                        }
+                        to_send = Some(std::mem::take(&mut self.input_text));
+                    }
+                });
+
+            if self.is_thinking {
+                let stop_btn = egui::Button::new(
+                    RichText::new("Stop")
+                        .size(12.5)
+                        .color(theme::RED)
+                        .strong(),
+                )
+                .fill(theme::RED_SOFT)
+                .stroke(Stroke::new(1.0_f32, theme::RED))
+                .corner_radius(CornerRadius::same(9))
+                .min_size(Vec2::new(56.0, 38.0));
+                if ui.add(stop_btn).clicked() {
+                    self.stop_active_run();
+                }
+            } else {
+                let send_btn = egui::Button::new(
+                    RichText::new(if is_home_palette { "Go" } else { "Send" })
+                        .size(13.0)
+                        .color(Color32::WHITE)
+                        .strong(),
+                )
+                .fill(theme::ACCENT)
+                .corner_radius(CornerRadius::same(9))
+                .min_size(Vec2::new(56.0, 38.0));
+                if ui.add(send_btn).clicked() {
                     to_send = Some(std::mem::take(&mut self.input_text));
                 }
-            });
-
-            let send_btn = egui::Button::new(
-                RichText::new("Ask")
-                    .size(13.0)
-                    .color(Color32::WHITE)
-                    .strong(),
-            )
-            .fill(theme::ACCENT)
-            .corner_radius(CornerRadius::same(9))
-            .min_size(Vec2::new(56.0, 38.0));
-            if ui.add_enabled(!self.is_thinking, send_btn).clicked() {
-                to_send = Some(std::mem::take(&mut self.input_text));
             }
         });
 
@@ -975,100 +1040,318 @@ impl ItGaiApp {
         let mut approve_clicked = false;
         let mut cancel_clicked = false;
         let mut go_settings = false;
+        let mut open_conv_id: Option<i64> = None;
+        let mut quick_undo_id: Option<i64> = None;
         let mut copy_toast: Option<String> = None;
 
         let panel_w = ui.available_width().max(200.0);
-        ScrollArea::vertical()
-            .id_salt("chat_scroll")
-            .auto_shrink([false, false])
-            .stick_to_bottom(true)
-            .show(ui, |ui| {
-                ui.set_width(panel_w);
-                ui.set_max_width(panel_w);
 
-                if self.messages.is_empty() {
-                    ui.add_space(28.0);
-                    ui.label(
-                        RichText::new("What's acting up?")
-                            .size(20.0)
-                            .strong()
-                            .color(theme::TEXT_PRIMARY),
-                    );
+        if self.messages.is_empty() {
+            // === BEYOND-CHAT HOME WORKBENCH (Raycast Command Bar + CleanMyMac Bento Grid) ===
+            ScrollArea::vertical()
+                .id_salt("workbench_home_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.set_width(panel_w);
+                    ui.set_max_width(panel_w);
+
                     ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(format!(
-                            "{} · {}",
-                            self.profile.os_name,
-                            if let Some(m) = self.config.resolve_model(RoutingRole::ReasoningAndFixes) {
-                                format!("{} ready", m.name)
-                            } else {
-                                "Local Mode".into()
-                            }
-                        ))
-                        .size(12.5)
-                        .color(theme::TEXT_MUTED),
-                    );
+                    self.render_command_bar(ctx, ui, true);
 
                     ui.add_space(16.0);
-                    let starters = [
-                        ("Recent crashes", "What crashed or threw errors recently?"),
-                        ("Audio & mic", "Check my audio devices and microphone."),
-                        ("Wi-Fi & network", "Check my Wi-Fi and network status."),
-                        ("Disk space", "What's taking up disk space?"),
-                        ("Find PDFs", "Where are my recent pdf files?"),
-                    ];
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-                        for (label, prompt) in starters {
-                            let chip = egui::Button::new(
-                                RichText::new(label)
-                                    .size(12.5)
-                                    .color(theme::TEXT_PRIMARY),
-                            )
-                            .fill(theme::BG_CARD)
-                            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-                            .corner_radius(CornerRadius::same(16))
-                            .min_size(Vec2::new(0.0, 32.0));
-                            if ui.add(chip).clicked() {
-                                quick_prompt = Some(prompt.to_string());
-                            }
+
+                    // 2x2 Actionable Live Bento Grid
+                    let tile_w = ((panel_w - 10.0) / 2.0).max(120.0);
+                    let health_dot = self.pulse_color();
+                    let health_metric = if self.pulse.recent_error_count > 0 {
+                        format!("{} alert(s)", self.pulse.recent_error_count)
+                    } else {
+                        "Healthy".into()
+                    };
+                    let health_sub = format!(
+                        "CPU {:.0}% · RAM {:.0}% · GPU {}",
+                        self.pulse.cpu_pct, self.pulse.ram_pct, self.pulse.gpu_short
+                    );
+
+                    let disk_dot = if self.pulse.disk_used_pct > 88.0 {
+                        theme::RED
+                    } else if self.pulse.disk_used_pct > 75.0 {
+                        theme::AMBER
+                    } else {
+                        theme::ACCENT
+                    };
+                    let disk_metric = format!("{:.0} GB free", self.pulse.disk_free_gb);
+                    let disk_sub = format!("{:.0}% used · Find hogs", self.pulse.disk_used_pct);
+
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        if theme::bento_tile(
+                            ui,
+                            tile_w,
+                            health_dot,
+                            "System Health",
+                            &health_metric,
+                            &health_sub,
+                        )
+                        .clicked()
+                        {
+                            quick_prompt = Some(
+                                "Check recent crashes, errors, and anything slowing down my PC."
+                                    .into(),
+                            );
+                        }
+                        if theme::bento_tile(
+                            ui,
+                            tile_w,
+                            disk_dot,
+                            "Storage",
+                            &disk_metric,
+                            &disk_sub,
+                        )
+                        .clicked()
+                        {
+                            quick_prompt =
+                                Some("What is taking up the most disk space on my PC?".into());
                         }
                     });
 
-                    if !self.config.has_any_model() {
-                        ui.add_space(18.0);
-                        let key_btn = egui::Button::new(
-                            RichText::new("Add an AI model (API key or Local AI) →")
-                                .size(12.0)
-                                .color(theme::ACCENT),
+                    ui.add_space(10.0);
+
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        let audio_short = self
+                            .profile
+                            .audio_stack
+                            .split(' ')
+                            .next()
+                            .unwrap_or("Audio");
+                        if theme::bento_tile(
+                            ui,
+                            tile_w,
+                            theme::GREEN,
+                            "Audio & Wi-Fi",
+                            audio_short,
+                            "Check mic, sound & network",
                         )
-                        .fill(Color32::TRANSPARENT)
-                        .stroke(Stroke::NONE);
-                        if ui.add(key_btn).clicked() {
-                            go_settings = true;
+                        .clicked()
+                        {
+                            quick_prompt = Some(
+                                "Check my audio devices, microphone, and Wi-Fi / network status."
+                                    .into(),
+                            );
+                        }
+                        if theme::bento_tile(
+                            ui,
+                            tile_w,
+                            theme::ACCENT,
+                            "Find Files",
+                            "Instant search",
+                            "PDFs, docs & downloads",
+                        )
+                        .clicked()
+                        {
+                            quick_prompt = Some(
+                                "Show me my most recently modified PDF and document files.".into(),
+                            );
+                        }
+                    });
+
+                    // Active Undoable Change Banner
+                    if let Some(last_fix) = self
+                        .command_logs
+                        .iter()
+                        .find(|c| c.kind == "action" && c.status == "active")
+                        .cloned()
+                    {
+                        ui.add_space(14.0);
+                        egui::Frame::new()
+                            .fill(theme::BG_SURFACE)
+                            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::symmetric(12, 9))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            RichText::new("LAST APPLIED FIX")
+                                                .size(10.0)
+                                                .strong()
+                                                .color(theme::TEXT_MUTED),
+                                        );
+                                        ui.label(
+                                            RichText::new(&last_fix.title)
+                                                .size(12.8)
+                                                .strong()
+                                                .color(theme::TEXT_PRIMARY),
+                                        );
+                                    });
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let can_undo = last_fix.reversibility != "irreversible"
+                                                && (!last_fix.undo_command.trim().is_empty()
+                                                    || !last_fix.backups.is_empty());
+                                            if can_undo && ui.small_button("Undo").clicked() {
+                                                quick_undo_id = Some(last_fix.id);
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+                    }
+
+                    // Recent Sessions quick-resume list
+                    if !self.conversations.is_empty() {
+                        ui.add_space(16.0);
+                        ui.label(
+                            RichText::new("RECENT")
+                                .size(10.5)
+                                .strong()
+                                .color(theme::TEXT_MUTED),
+                        );
+                        ui.add_space(4.0);
+                        for conv in self.conversations.iter().take(3) {
+                            let row = egui::Button::new(
+                                RichText::new(&conv.title)
+                                    .size(12.5)
+                                    .color(theme::TEXT_SECONDARY),
+                            )
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE)
+                            .min_size(Vec2::new(panel_w, 28.0));
+                            if ui.add(row).clicked() {
+                                open_conv_id = Some(conv.id);
+                            }
                         }
                     }
-                } else {
-                    for (idx, msg) in self.messages.iter().enumerate() {
+
+                    // Quiet keyboard shortcut hints + model prompt
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        theme::kbd_hint(ui, "Ctrl+K");
+                        ui.label(RichText::new("focus").size(11.0).color(theme::TEXT_MUTED));
+                        ui.add_space(6.0);
+                        theme::kbd_hint(ui, "Ctrl+N");
+                        ui.label(RichText::new("new task").size(11.0).color(theme::TEXT_MUTED));
+                        if !self.config.has_any_model() {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let key_btn = egui::Button::new(
+                                        RichText::new("Add AI model →")
+                                            .size(11.5)
+                                            .color(theme::ACCENT),
+                                    )
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::NONE);
+                                    if ui.add(key_btn).clicked() {
+                                        go_settings = true;
+                                    }
+                                },
+                            );
+                        }
+                    });
+                });
+        } else {
+            // === STRUCTURED INCIDENT TIMELINE (Beyond-Chat Agentic Workbench) ===
+            ScrollArea::vertical()
+                .id_salt("chat_scroll")
+                .auto_shrink([false, false])
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    ui.set_width(panel_w);
+                    ui.set_max_width(panel_w);
+
+                    for (idx, msg) in self.messages.iter_mut().enumerate() {
                         let is_user = msg.role == ChatRole::User;
-                        ui.add_space(if is_user { 12.0 } else { 8.0 });
+                        ui.add_space(if is_user { 14.0 } else { 8.0 });
 
                         if is_user {
-                            // Clean compact user bubble (no redundant "You" label)
+                            // Crisp Incident Issue Header with left accent rail
                             egui::Frame::new()
-                                .fill(theme::BG_USER_BUBBLE)
-                                .corner_radius(CornerRadius::same(12))
+                                .fill(theme::BG_SURFACE)
+                                .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                                .corner_radius(CornerRadius::same(9))
                                 .inner_margin(Margin::symmetric(14, 10))
                                 .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
+                                    ui.set_max_width((panel_w - 28.0).max(120.0));
+                                    let r = ui.max_rect();
+                                    ui.painter().line_segment(
+                                        [
+                                            egui::pos2(r.left() - 10.0, r.top() + 1.0),
+                                            egui::pos2(r.left() - 10.0, r.bottom() - 1.0),
+                                        ],
+                                        Stroke::new(3.0_f32, theme::ACCENT),
+                                    );
                                     render_formatted_text(ui, &msg.text, &mut copy_toast);
                                 });
                         } else {
-                            // Frameless clean editorial reply (no box-in-box clutter)
+                            // Timeline Steps FIRST (progressive disclosure before verdict)
+                            if !msg.tool_traces.is_empty() {
+                                egui::Frame::new()
+                                    .fill(theme::BG_SURFACE)
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(Margin::symmetric(10, 7))
+                                    .show(ui, |ui| {
+                                        ui.set_max_width((panel_w - 20.0).max(120.0));
+                                        egui::CollapsingHeader::new(
+                                            RichText::new(format!(
+                                                "●  {} terminal check{} completed",
+                                                msg.tool_traces.len(),
+                                                if msg.tool_traces.len() == 1 { "" } else { "s" }
+                                            ))
+                                            .size(12.0)
+                                            .color(theme::GREEN),
+                                        )
+                                        .id_salt(format!("trace_{}", idx))
+                                        .default_open(self.config.technical_mode)
+                                        .show(ui, |ui| {
+                                            for (t_idx, t) in msg.tool_traces.iter().enumerate() {
+                                                ui.add_space(4.0);
+                                                ui.horizontal(|ui| {
+                                                    ui.label(
+                                                        RichText::new("●")
+                                                            .size(8.5)
+                                                            .color(theme::GREEN),
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(&t.summary)
+                                                            .size(12.0)
+                                                            .color(theme::TEXT_PRIMARY),
+                                                    );
+                                                });
+                                                if let Some(ref c) = t.command {
+                                                    theme::command_box(
+                                                        ui,
+                                                        &format!("trace_cmd_{}_{}", idx, t_idx),
+                                                        c,
+                                                        false,
+                                                        &mut copy_toast,
+                                                    );
+                                                }
+                                                egui::Frame::new()
+                                                    .fill(theme::BG_TERMINAL)
+                                                    .corner_radius(CornerRadius::same(6))
+                                                    .inner_margin(Margin::same(8))
+                                                    .show(ui, |ui| {
+                                                        ui.label(
+                                                            RichText::new(&t.raw_output)
+                                                                .monospace()
+                                                                .size(11.0)
+                                                                .color(theme::TEXT_SECONDARY),
+                                                        );
+                                                    });
+                                            }
+                                        });
+                                    });
+                                ui.add_space(8.0);
+                            }
+
+                            // Calm Diagnostic Verdict
                             egui::Frame::new()
-                                .inner_margin(Margin::symmetric(4, 4))
+                                .inner_margin(Margin::symmetric(4, 2))
                                 .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
+                                    ui.set_max_width((panel_w - 8.0).max(120.0));
 
                                     if msg.redactions_count > 0 {
                                         theme::badge(
@@ -1120,7 +1403,7 @@ impl ItGaiApp {
                                     }
 
                                     if let Some(ref reasoning) = msg.reasoning {
-                                        ui.add_space(6.0);
+                                        ui.add_space(4.0);
                                         egui::CollapsingHeader::new(
                                             RichText::new("Reasoning")
                                                 .size(11.5)
@@ -1177,9 +1460,10 @@ impl ItGaiApp {
                                                             ),
                                                             |ui| {
                                                                 if ui.button("Open").clicked() {
-                                                                    let _ = open_path_in_file_manager(
-                                                                        &f.path,
-                                                                    );
+                                                                    let _ =
+                                                                        open_path_in_file_manager(
+                                                                            &f.path,
+                                                                        );
                                                                 }
                                                             },
                                                         );
@@ -1189,7 +1473,10 @@ impl ItGaiApp {
                                         }
                                     }
 
-                                    if let Some(ref action) = msg.proposed_action {
+                                    // Risk-Calibrated Checkpoint Card with Inline Command Editing & Point-of-No-Return Bar
+                                    let is_pending = msg.action_status.as_deref() == Some("pending")
+                                        && self.pending_action.is_some();
+                                    if let Some(ref mut action) = msg.proposed_action {
                                         ui.add_space(10.0);
                                         let is_irreversible = action.reversibility
                                             == "irreversible"
@@ -1197,10 +1484,10 @@ impl ItGaiApp {
                                         let border = if is_irreversible {
                                             theme::RED
                                         } else {
-                                            theme::BORDER_SUBTLE
+                                            theme::BORDER_STRONG
                                         };
                                         let bg = if is_irreversible {
-                                            Color32::from_rgb(38, 17, 21)
+                                            Color32::from_rgb(34, 16, 20)
                                         } else {
                                             theme::BG_CARD
                                         };
@@ -1214,21 +1501,34 @@ impl ItGaiApp {
                                             .corner_radius(CornerRadius::same(10))
                                             .inner_margin(Margin::symmetric(14, 12))
                                             .show(ui, |ui| {
+                                                ui.set_max_width((panel_w - 36.0).max(120.0));
+
+                                                if is_irreversible {
+                                                    egui::Frame::new()
+                                                        .fill(theme::RED_SOFT)
+                                                        .corner_radius(CornerRadius::same(6))
+                                                        .inner_margin(Margin::symmetric(8, 4))
+                                                        .show(ui, |ui| {
+                                                            ui.label(
+                                                                RichText::new(
+                                                                    "POINT OF NO RETURN — IRREVERSIBLE ACTION",
+                                                                )
+                                                                .size(10.5)
+                                                                .strong()
+                                                                .color(theme::RED),
+                                                            );
+                                                        });
+                                                    ui.add_space(6.0);
+                                                }
+
                                                 ui.horizontal_wrapped(|ui| {
                                                     ui.label(
                                                         RichText::new(&action.title)
                                                             .strong()
-                                                            .size(13.5)
+                                                            .size(14.0)
                                                             .color(theme::TEXT_PRIMARY),
                                                     );
-                                                    if is_irreversible {
-                                                        theme::badge(
-                                                            ui,
-                                                            "IRREVERSIBLE",
-                                                            theme::RED,
-                                                            theme::RED_SOFT,
-                                                        );
-                                                    } else {
+                                                    if !is_irreversible {
                                                         theme::badge(
                                                             ui,
                                                             "UNDOABLE",
@@ -1268,27 +1568,33 @@ impl ItGaiApp {
                                                 }
 
                                                 if self.config.technical_mode || is_irreversible {
-                                                    ui.add_space(6.0);
-                                                    theme::command_box(
+                                                    ui.add_space(8.0);
+                                                    theme::command_box_editable(
                                                         ui,
                                                         &format!("act_cmd_{}", idx),
-                                                        &action.command,
+                                                        &mut action.command,
+                                                        is_pending,
                                                         is_irreversible,
                                                         &mut copy_toast,
                                                     );
                                                 } else {
-                                                    ui.add_space(4.0);
+                                                    ui.add_space(6.0);
                                                     egui::CollapsingHeader::new(
-                                                        RichText::new("Terminal command")
-                                                            .size(11.5)
-                                                            .color(theme::TEXT_MUTED),
+                                                        RichText::new(if is_pending {
+                                                            "Inspect / edit terminal command"
+                                                        } else {
+                                                            "Terminal command"
+                                                        })
+                                                        .size(11.5)
+                                                        .color(theme::TEXT_MUTED),
                                                     )
                                                     .id_salt(format!("cmd_prev_{}", idx))
                                                     .show(ui, |ui| {
-                                                        theme::command_box(
+                                                        theme::command_box_editable(
                                                             ui,
                                                             &format!("act_cmd_{}", idx),
-                                                            &action.command,
+                                                            &mut action.command,
+                                                            is_pending,
                                                             false,
                                                             &mut copy_toast,
                                                         );
@@ -1297,9 +1603,7 @@ impl ItGaiApp {
 
                                                 ui.add_space(10.0);
                                                 match msg.action_status.as_deref() {
-                                                    Some("pending")
-                                                        if self.pending_action.is_some() =>
-                                                    {
+                                                    Some("pending") if is_pending => {
                                                         ui.horizontal(|ui| {
                                                             let btn_label = if is_irreversible {
                                                                 "I Understand — Run Anyway"
@@ -1327,7 +1631,7 @@ impl ItGaiApp {
                                                     Some("approved") => {
                                                         theme::badge(
                                                             ui,
-                                                            "Ran",
+                                                            "Executed",
                                                             theme::GREEN,
                                                             theme::GREEN_SOFT,
                                                         );
@@ -1344,71 +1648,25 @@ impl ItGaiApp {
                                                 }
                                             });
                                     }
-
-                                    if !msg.tool_traces.is_empty() {
-                                        ui.add_space(6.0);
-                                        egui::CollapsingHeader::new(
-                                            RichText::new(format!(
-                                                "{} terminal check{}",
-                                                msg.tool_traces.len(),
-                                                if msg.tool_traces.len() == 1 { "" } else { "s" }
-                                            ))
-                                            .size(11.5)
-                                            .color(theme::TEXT_MUTED),
-                                        )
-                                        .id_salt(format!("trace_{}", idx))
-                                        .default_open(self.config.technical_mode)
-                                        .show(ui, |ui| {
-                                            for t in &msg.tool_traces {
-                                                ui.label(
-                                                    RichText::new(&t.summary)
-                                                        .size(12.0)
-                                                        .color(theme::ACCENT),
-                                                );
-                                                if let Some(ref c) = t.command {
-                                                    theme::command_box(
-                                                        ui,
-                                                        &format!("trace_cmd_{}_{}", idx, c.len()),
-                                                        c,
-                                                        false,
-                                                        &mut copy_toast,
-                                                    );
-                                                }
-                                                egui::Frame::new()
-                                                    .fill(theme::BG_SURFACE)
-                                                    .corner_radius(CornerRadius::same(6))
-                                                    .inner_margin(Margin::same(8))
-                                                    .show(ui, |ui| {
-                                                        ui.label(
-                                                            RichText::new(&t.raw_output)
-                                                                .monospace()
-                                                                .size(11.0)
-                                                                .color(theme::TEXT_SECONDARY),
-                                                        );
-                                                    });
-                                                ui.add_space(4.0);
-                                            }
-                                        });
-                                    }
                                 });
                         }
                     }
 
+                    // Live Step Timeline while actively running
                     if self.is_thinking {
-                        ui.add_space(10.0);
+                        ui.add_space(12.0);
                         egui::Frame::new()
                             .fill(theme::BG_SURFACE)
                             .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
                             .corner_radius(CornerRadius::same(10))
                             .inner_margin(Margin::symmetric(12, 10))
                             .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
+                                ui.set_max_width((panel_w - 24.0).max(120.0));
                                 for done_step in &self.live_steps {
                                     ui.horizontal(|ui| {
                                         ui.label(
-                                            RichText::new("✓")
-                                                .size(12.0)
-                                                .strong()
+                                            RichText::new("●")
+                                                .size(8.5)
                                                 .color(theme::GREEN),
                                         );
                                         ui.label(
@@ -1428,16 +1686,23 @@ impl ItGaiApp {
                                 });
                             });
                     }
-                    ui.add_space(10.0);
-                }
-            });
+                    ui.add_space(12.0);
+                });
+        }
 
         if let Some(t) = copy_toast {
             self.set_toast(t);
         }
-
         if go_settings {
             self.tab = ActiveTab::Settings;
+        }
+        if let Some(cid) = open_conv_id {
+            self.open_saved_conversation(cid);
+        }
+        if let Some(uid) = quick_undo_id {
+            self.tab = ActiveTab::Logs;
+            self.logs_subtab = LogsSubTab::Commands;
+            self.request_undo_step(uid);
         }
         if approve_clicked {
             self.approve_pending_action(ctx);
@@ -2954,6 +3219,36 @@ impl eframe::App for ItGaiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_events();
 
+        // Keyboard-first shortcuts (Raycast velocity)
+        if !self.mini_mode {
+            let (ctrl_k, ctrl_n, esc) = ctx.input(|i| {
+                (
+                    i.modifiers.command && i.key_pressed(egui::Key::K),
+                    i.modifiers.command && i.key_pressed(egui::Key::N),
+                    i.key_pressed(egui::Key::Escape),
+                )
+            });
+            if ctrl_k {
+                self.tab = ActiveTab::Ask;
+                self.focus_command_bar = true;
+            }
+            if ctrl_n {
+                self.tab = ActiveTab::Ask;
+                self.messages.clear();
+                self.current_session_id = None;
+                self.session_context = None;
+                self.pending_action = None;
+                self.focus_command_bar = true;
+            }
+            if esc {
+                if self.pending_undo_plan.is_some() {
+                    self.pending_undo_plan = None;
+                } else if self.editing_model_id.is_some() {
+                    self.editing_model_id = None;
+                }
+            }
+        }
+
         if self.mini_mode {
             self.render_mini_pill(ctx);
             return;
@@ -2970,8 +3265,9 @@ impl eframe::App for ItGaiApp {
                 self.render_header(ctx, ui);
             });
 
-        // Pin the composer cleanly to the bottom of the window on the Ask tab!
-        if self.tab == ActiveTab::Ask {
+        // On Home Workbench the Command Palette lives prominently at top;
+        // once inside an active incident, dock the follow-up bar cleanly at the bottom.
+        if self.tab == ActiveTab::Ask && !self.messages.is_empty() {
             egui::TopBottomPanel::bottom("composer_panel")
                 .frame(
                     egui::Frame::new()
@@ -2980,7 +3276,7 @@ impl eframe::App for ItGaiApp {
                         .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE)),
                 )
                 .show(ctx, |ui| {
-                    self.render_composer(ctx, ui);
+                    self.render_command_bar(ctx, ui, false);
                 });
         }
 
