@@ -639,6 +639,83 @@ pub fn summarize_fix_for_memory(
     })
 }
 
+/// Distills a finished chat into a concise Machine Memory entry when the user starts a new chat,
+/// so IT gAI always remembers past investigations, findings, and changes without resuming old threads.
+pub fn summarize_chat_for_memory(
+    summarizer: &ModelEntry,
+    transcript: &str,
+    existing_titles: &[String],
+) -> Option<NewMemoryEntry> {
+    let client = Client::builder()
+        .timeout(std::time::Duration::from_secs(45))
+        .build()
+        .ok()?;
+    let existing_hint = if existing_titles.is_empty() {
+        "None".to_string()
+    } else {
+        existing_titles
+            .iter()
+            .take(15)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+
+    let prompt = format!(
+        "A user finished a troubleshooting chat with their desktop IT assistant and started a fresh chat.\n\
+         Already saved in Machine Memory: {}\n\n\
+         Conversation transcript:\n{}\n\n\
+         If everything important from this chat is already covered in Machine Memory OR the chat was trivial/uninformative (e.g. just 'hi' or an API error), return ONLY: {{\"skip\": true}}\n\
+         Otherwise, distill the key finding, decision, system quirk, or fix into compact JSON with keys:\n\
+         category (one of: fix, workaround, setting, quirk, note), title (short, specific), symptom, root_cause, solution (plain-English takeaway of what was found or done), revert_hint, tags.\n\
+         Return ONLY valid JSON.",
+        existing_hint, transcript
+    );
+
+    let turns = vec![TurnItem::UserText(prompt)];
+    let reply = call_provider(
+        &client,
+        summarizer,
+        "Return compact valid JSON only. Never wrap in prose.",
+        "",
+        &turns,
+        false,
+        false,
+    )
+    .ok()?;
+
+    let cleaned = reply
+        .text
+        .trim()
+        .trim_start_matches("```json")
+        .trim_start_matches("```")
+        .trim_end_matches("```")
+        .trim();
+    let v: Value = serde_json::from_str(cleaned).ok()?;
+    if v["skip"].as_bool().unwrap_or(false) {
+        return None;
+    }
+    let title = v["title"].as_str()?.trim().to_string();
+    if title.is_empty() {
+        return None;
+    }
+    let category = match v["category"].as_str().unwrap_or("note") {
+        "fix" | "workaround" | "setting" | "quirk" | "note" => {
+            v["category"].as_str().unwrap_or("note").to_string()
+        }
+        _ => "note".to_string(),
+    };
+    Some(NewMemoryEntry {
+        category,
+        title,
+        symptom: v["symptom"].as_str().unwrap_or("").trim().to_string(),
+        root_cause: v["root_cause"].as_str().unwrap_or("").trim().to_string(),
+        solution: v["solution"].as_str().unwrap_or("").trim().to_string(),
+        revert_hint: v["revert_hint"].as_str().unwrap_or("").trim().to_string(),
+        tags: v["tags"].as_str().unwrap_or("chat-memory").trim().to_string(),
+    })
+}
+
 fn tool_specs() -> Vec<(&'static str, &'static str, Value)> {
     vec![
         (

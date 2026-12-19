@@ -26,6 +26,7 @@ pub use config::{
 pub use local_models::{discover_local_models, fetch_provider_models, LocalDiscoveryResult};
 pub use memory::{MemoryEntry, MemoryStore};
 pub use profile::MachineProfile;
+pub use providers::summarize_chat_for_memory;
 pub use redact::redact_secrets;
 pub use shell_history::{load_shell_history, ShellHistoryEntry, ShellHistoryReport};
 pub use tools::{

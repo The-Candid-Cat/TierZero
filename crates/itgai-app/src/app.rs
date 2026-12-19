@@ -8,10 +8,10 @@ use itgai_core::{
     build_initial_context_snapshot, default_model_for_provider, detect_provider_from_key,
     discover_local_models, execute_approved_action, fetch_provider_models, load_shell_history,
     open_path_in_file_manager, read_clipboard_text, redact_secrets, snapshot_files_in_command,
-    AgentResponse, AppConfig, AuditStore, ChatMessage, ChatRole, ClaudeEngine, CommandLogEntry,
-    ConversationSummary, CostTracker, HealthPulse, LocalDiscoveryResult, MachineProfile,
-    MemoryEntry, MemoryStore, ModelEntry, NewCommandLog, PendingAction, ProviderKind, RoutingRole,
-    ShellHistoryReport, UndoPlan, UndoRunReport,
+    summarize_chat_for_memory, AgentResponse, AppConfig, AuditStore, ChatMessage, ChatRole,
+    ClaudeEngine, CommandLogEntry, ConversationSummary, CostTracker, HealthPulse,
+    LocalDiscoveryResult, MachineProfile, MemoryEntry, MemoryStore, ModelEntry, NewCommandLog,
+    PendingAction, ProviderKind, RoutingRole, ShellHistoryReport, UndoPlan, UndoRunReport,
 };
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
@@ -19,7 +19,8 @@ use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
-    Ask,
+    Home,
+    Chat,
     Logs,
     Memory,
     MyPc,
@@ -42,6 +43,7 @@ enum AddModelTab {
 enum WorkerEvent {
     ProgressStep(u64, String),
     AgentDone(u64, Result<AgentResponse, String>),
+    MemoryArchived(Option<String>),
     UndoDone(Result<UndoRunReport, String>),
     ProfileRefreshed(MachineProfile),
     PulseUpdate(HealthPulse),
@@ -52,10 +54,10 @@ enum WorkerEvent {
 
 pub struct ItGaiApp {
     tab: ActiveTab,
-    show_home_dashboard: bool,
     logs_subtab: LogsSubTab,
     mini_mode: bool,
     show_add_model_form: bool,
+    chat_archived_to_memory: bool,
     config: AppConfig,
     profile: MachineProfile,
     memory_store: MemoryStore,
@@ -169,11 +171,11 @@ impl ItGaiApp {
 
         let show_add_model_form = !config.has_any_model();
         Self {
-            tab: ActiveTab::Ask,
-            show_home_dashboard: true,
+            tab: ActiveTab::Home,
             logs_subtab: LogsSubTab::Commands,
             mini_mode: false,
             show_add_model_form,
+            chat_archived_to_memory: false,
             config,
             profile,
             memory_store,
@@ -296,8 +298,8 @@ impl ItGaiApp {
         if trimmed.is_empty() || self.is_thinking {
             return;
         }
-        self.tab = ActiveTab::Ask;
-        self.show_home_dashboard = false;
+        self.tab = ActiveTab::Chat;
+        self.chat_archived_to_memory = false;
         let session_id = self.ensure_session(&trimmed);
         let _ = self
             .audit_store
@@ -539,42 +541,48 @@ impl ItGaiApp {
         });
     }
 
-    fn open_saved_conversation(&mut self, session_id: i64) {
-        if let Ok(stored) = self.audit_store.load_conversation_messages(session_id) {
-            self.current_session_id = Some(session_id);
-            self.session_context = None;
-            self.pending_action = None;
-            self.messages = stored
-                .into_iter()
-                .map(|m| ChatMessage {
-                    role: if m.role == "user" {
-                        ChatRole::User
-                    } else {
-                        ChatRole::Assistant
-                    },
-                    text: m.text,
-                    reasoning: m.reasoning,
-                    model_used: m.model_used,
-                    tool_traces: Vec::new(),
-                    file_matches: Vec::new(),
-                    proposed_action: None,
-                    action_status: None,
-                    logged_action_id: None,
-                    redactions_count: 0,
-                })
-                .collect();
-            self.tab = ActiveTab::Ask;
-            self.show_home_dashboard = false;
+    /// Clears the current chat so the user always gets a clean slate,
+    /// while automatically distilling anything useful from the old chat into Machine Memory.
+    fn archive_and_clear_chat(&mut self, ctx: &egui::Context) {
+        if self.is_thinking {
+            self.stop_active_run();
         }
-    }
+        let has_meaningful_reply = self.messages.iter().any(|m| {
+            m.role == ChatRole::Assistant && m.model_used.as_deref() != Some("Error")
+        });
+        if has_meaningful_reply && !self.chat_archived_to_memory {
+            self.chat_archived_to_memory = true;
+            let transcript = build_chat_transcript(&self.messages);
+            let config = self.config.clone();
+            let memory = self.memory_store.clone();
+            let tx = self.tx.clone();
+            let repaint_ctx = ctx.clone();
 
-    fn start_fresh_chat(&mut self, text: String) {
+            thread::spawn(move || {
+                let existing_titles: Vec<String> = memory
+                    .list(30)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|e| e.title)
+                    .collect();
+
+                let entry = if let Some(summarizer) = config.resolve_model(RoutingRole::Summary) {
+                    summarize_chat_for_memory(&summarizer, &transcript, &existing_titles)
+                } else {
+                    build_local_fallback_memory(&transcript)
+                };
+
+                let saved_title = entry.and_then(|e| memory.add(e).ok()).map(|m| m.title);
+                let _ = tx.send(WorkerEvent::MemoryArchived(saved_title));
+                repaint_ctx.request_repaint();
+            });
+        }
+
         self.messages.clear();
         self.current_session_id = None;
         self.session_context = None;
         self.pending_action = None;
-        self.show_home_dashboard = false;
-        let _ = text;
+        self.chat_archived_to_memory = false;
     }
 
     fn poll_events(&mut self) {
@@ -617,6 +625,13 @@ impl ItGaiApp {
                     if self.editing_model_id.as_deref() == Some(target_id.as_str()) {
                         self.is_fetching_edit_models = false;
                         self.editing_model_choices = models;
+                    }
+                }
+                WorkerEvent::MemoryArchived(saved_title) => {
+                    self.reload_memories();
+                    self.session_context = None;
+                    if saved_title.is_some() {
+                        self.set_toast("Previous chat saved to Memory");
                     }
                 }
                 WorkerEvent::UndoDone(res) => {
@@ -831,16 +846,12 @@ impl ItGaiApp {
                     let _ = self.config.save();
                 }
 
-                if self.tab == ActiveTab::Ask && !self.show_home_dashboard {
+                if self.tab == ActiveTab::Chat && !self.messages.is_empty() {
                     if theme::header_pill(ui, "+ New", false, theme::TEXT_PRIMARY, theme::BG_CARD)
-                        .on_hover_text("Start a new chat on Home (Ctrl+N)")
+                        .on_hover_text("Start a fresh chat (saves old chat to Memory · Ctrl+N)")
                         .clicked()
                     {
-                        self.messages.clear();
-                        self.current_session_id = None;
-                        self.session_context = None;
-                        self.pending_action = None;
-                        self.show_home_dashboard = true;
+                        self.archive_and_clear_chat(ctx);
                         self.focus_command_bar = true;
                     }
                 }
@@ -849,16 +860,18 @@ impl ItGaiApp {
 
         ui.add_space(6.0);
 
-        // Row 2: Clean flat underline nav bar
+        // Row 2: Clean flat underline nav bar (6 dedicated sections)
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            let home_label = if !self.messages.is_empty() && !self.show_home_dashboard {
-                "← Home".to_string()
+            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.spacing_mut().button_padding = Vec2::new(7.0, 5.0);
+            let chat_label = if self.is_thinking {
+                "Chat ●".to_string()
             } else {
-                "Home".to_string()
+                "Chat".to_string()
             };
             let tabs = [
-                (ActiveTab::Ask, home_label),
+                (ActiveTab::Home, "Home".to_string()),
+                (ActiveTab::Chat, chat_label),
                 (
                     ActiveTab::Logs,
                     if self.command_logs.is_empty() {
@@ -881,30 +894,29 @@ impl ItGaiApp {
             for (t, label) in tabs {
                 let is_sel = self.tab == t;
                 if theme::nav_tab(ui, &label, is_sel).clicked() {
-                    if t == ActiveTab::Ask {
-                        // Clicking Home ALWAYS brings you back to the Home Dashboard (keeping your active chat resumable!)
-                        self.tab = ActiveTab::Ask;
-                        self.show_home_dashboard = true;
-                        self.reload_logs();
-                    } else {
-                        self.tab = t;
-                        match t {
-                            ActiveTab::Memory => self.reload_memories(),
-                            ActiveTab::Logs => {
-                                self.reload_logs();
-                                if self.logs_subtab == LogsSubTab::ShellHistory {
-                                    self.reload_shell_history();
-                                }
-                            }
-                            _ => {}
+                    self.tab = t;
+                    match t {
+                        ActiveTab::Home => {
+                            self.reload_logs();
                         }
+                        ActiveTab::Chat => {
+                            self.focus_command_bar = true;
+                        }
+                        ActiveTab::Memory => self.reload_memories(),
+                        ActiveTab::Logs => {
+                            self.reload_logs();
+                            if self.logs_subtab == LogsSubTab::ShellHistory {
+                                self.reload_shell_history();
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
         });
 
-        // Quiet single-line telemetry only when inside an active investigation
-        if self.tab == ActiveTab::Ask && !self.show_home_dashboard {
+        // Quiet single-line telemetry only while actively troubleshooting in Chat
+        if self.tab == ActiveTab::Chat && !self.messages.is_empty() {
             ui.add_space(4.0);
             ui.label(
                 RichText::new(format!(
@@ -934,6 +946,7 @@ impl ItGaiApp {
 
     fn render_command_bar(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, is_home_palette: bool) {
         let mut to_send: Option<String> = None;
+        let mut started_typing_on_home = false;
 
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
@@ -964,6 +977,9 @@ impl ItGaiApp {
                         }
                         self.input_text.push_str(&format!("```\n{}\n```", clean));
                         self.set_toast("Clipboard attached");
+                        if is_home_palette {
+                            started_typing_on_home = true;
+                        }
                     }
                     Err(e) => {
                         self.set_toast(e.to_string());
@@ -972,13 +988,12 @@ impl ItGaiApp {
             }
 
             let box_w = (ui.available_width() - 66.0).max(120.0);
-            let input_id = if is_home_palette {
-                "workbench_command_input"
-            } else {
-                "followup_command_input"
-            };
+            // Shared persistent ID so typing on Home transitions seamlessly into Chat without losing focus or characters!
+            let input_id = "main_chat_input";
             let placeholder = if is_home_palette {
-                "What's broken or what do you need done? (Ctrl+K)"
+                "Type anything to start a fresh chat… (Ctrl+K)"
+            } else if self.messages.is_empty() {
+                "Describe what's wrong or what you want checked…"
             } else {
                 "Follow up or ask next step…"
             };
@@ -1016,10 +1031,12 @@ impl ItGaiApp {
                             self.input_text.pop();
                         }
                         to_send = Some(std::mem::take(&mut self.input_text));
+                    } else if is_home_palette && resp.changed() && !self.input_text.is_empty() {
+                        started_typing_on_home = true;
                     }
                 });
 
-            if self.is_thinking {
+            if self.is_thinking && !is_home_palette {
                 let stop_btn = egui::Button::new(
                     RichText::new("Stop")
                         .size(12.5)
@@ -1051,280 +1068,255 @@ impl ItGaiApp {
 
         if let Some(prompt) = to_send {
             if is_home_palette {
-                // Asking from the Home Workbench ALWAYS starts a clean new conversation!
-                self.start_fresh_chat(String::new());
+                self.archive_and_clear_chat(ctx);
             }
+            self.send_user_message(ctx, prompt);
+        } else if started_typing_on_home {
+            // Starting to type on Home automatically opens a fresh Chat (preserving old chat in Memory)!
+            self.archive_and_clear_chat(ctx);
+            self.tab = ActiveTab::Chat;
+            self.focus_command_bar = true;
+        }
+    }
+
+    fn render_home_tab(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let mut quick_prompt: Option<String> = None;
+        let mut go_settings = false;
+        let mut quick_undo_id: Option<i64> = None;
+        let panel_w = ui.available_width().max(200.0);
+
+        ScrollArea::vertical()
+            .id_salt("workbench_home_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_width(panel_w);
+                ui.set_max_width(panel_w);
+
+                ui.add_space(4.0);
+                self.render_command_bar(ctx, ui, true);
+
+                ui.add_space(14.0);
+
+                // 2x2 Actionable Live Bento Grid
+                let tile_w = ((panel_w - 10.0) / 2.0).max(120.0);
+                let health_dot = self.pulse_color();
+                let health_metric = if self.pulse.recent_error_count > 0 {
+                    format!("{} alert(s)", self.pulse.recent_error_count)
+                } else {
+                    "Healthy".into()
+                };
+                let health_sub = format!(
+                    "CPU {:.0}% · RAM {:.0}% · GPU {}",
+                    self.pulse.cpu_pct, self.pulse.ram_pct, self.pulse.gpu_short
+                );
+
+                let disk_dot = if self.pulse.disk_used_pct > 88.0 {
+                    theme::RED
+                } else if self.pulse.disk_used_pct > 75.0 {
+                    theme::AMBER
+                } else {
+                    theme::ACCENT
+                };
+                let disk_metric = format!("{:.0} GB free", self.pulse.disk_free_gb);
+                let disk_sub = format!("{:.0}% used · Find hogs", self.pulse.disk_used_pct);
+
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    if theme::bento_tile(
+                        ui,
+                        tile_w,
+                        health_dot,
+                        "System Health",
+                        &health_metric,
+                        &health_sub,
+                    )
+                    .clicked()
+                    {
+                        quick_prompt = Some(
+                            "Check recent crashes, errors, and anything slowing down my PC.".into(),
+                        );
+                    }
+                    if theme::bento_tile(
+                        ui,
+                        tile_w,
+                        disk_dot,
+                        "Storage",
+                        &disk_metric,
+                        &disk_sub,
+                    )
+                    .clicked()
+                    {
+                        quick_prompt =
+                            Some("What is taking up the most disk space on my PC?".into());
+                    }
+                });
+
+                ui.add_space(10.0);
+
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let audio_short = self
+                        .profile
+                        .audio_stack
+                        .split(' ')
+                        .next()
+                        .unwrap_or("Audio");
+                    if theme::bento_tile(
+                        ui,
+                        tile_w,
+                        theme::GREEN,
+                        "Audio & Wi-Fi",
+                        audio_short,
+                        "Check mic, sound & network",
+                    )
+                    .clicked()
+                    {
+                        quick_prompt = Some(
+                            "Check my audio devices, microphone, and Wi-Fi / network status."
+                                .into(),
+                        );
+                    }
+                    if theme::bento_tile(
+                        ui,
+                        tile_w,
+                        theme::ACCENT,
+                        "Find Files",
+                        "Instant search",
+                        "PDFs, docs & downloads",
+                    )
+                    .clicked()
+                    {
+                        quick_prompt = Some(
+                            "Show me my most recently modified PDF and document files.".into(),
+                        );
+                    }
+                });
+
+                // Active Undoable Change Banner
+                if let Some(last_fix) = self
+                    .command_logs
+                    .iter()
+                    .find(|c| c.kind == "action" && c.status == "active")
+                    .cloned()
+                {
+                    ui.add_space(14.0);
+                    let card_w = (panel_w - 24.0).max(140.0);
+                    egui::Frame::new()
+                        .fill(theme::BG_SURFACE)
+                        .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(12, 9))
+                        .show(ui, |ui| {
+                            ui.set_min_width(card_w);
+                            ui.set_max_width(card_w);
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.set_max_width((card_w - 64.0).max(100.0));
+                                    ui.label(
+                                        RichText::new("LAST APPLIED FIX")
+                                            .size(10.0)
+                                            .strong()
+                                            .color(theme::TEXT_MUTED),
+                                    );
+                                    theme::wrap_label(
+                                        ui,
+                                        RichText::new(&last_fix.title)
+                                            .size(12.8)
+                                            .strong()
+                                            .color(theme::TEXT_PRIMARY),
+                                    );
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let can_undo = last_fix.reversibility != "irreversible"
+                                            && (!last_fix.undo_command.trim().is_empty()
+                                                || !last_fix.backups.is_empty());
+                                        if can_undo && theme::ghost_button(ui, "Undo").clicked() {
+                                            quick_undo_id = Some(last_fix.id);
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                }
+
+                // Quiet keyboard shortcut hints + model prompt
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    theme::kbd_hint(ui, "Ctrl+K");
+                    ui.label(RichText::new("focus").size(11.0).color(theme::TEXT_MUTED));
+                    ui.add_space(6.0);
+                    theme::kbd_hint(ui, "Ctrl+N");
+                    ui.label(RichText::new("new chat").size(11.0).color(theme::TEXT_MUTED));
+                    if !self.config.has_any_model() {
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                let key_btn = egui::Button::new(
+                                    RichText::new("Add AI model →")
+                                        .size(11.5)
+                                        .color(theme::ACCENT),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE);
+                                if ui.add(key_btn).clicked() {
+                                    go_settings = true;
+                                }
+                            },
+                        );
+                    }
+                });
+            });
+
+        if go_settings {
+            self.tab = ActiveTab::Settings;
+        }
+        if let Some(uid) = quick_undo_id {
+            self.tab = ActiveTab::Logs;
+            self.logs_subtab = LogsSubTab::Commands;
+            self.request_undo_step(uid);
+        }
+        if let Some(prompt) = quick_prompt {
+            self.archive_and_clear_chat(ctx);
             self.send_user_message(ctx, prompt);
         }
     }
 
-    fn render_ask_tab(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        let mut quick_prompt: Option<String> = None;
+    fn render_chat_tab(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         let mut approve_clicked = false;
         let mut cancel_clicked = false;
-        let mut go_settings = false;
-        let mut open_conv_id: Option<i64> = None;
-        let mut quick_undo_id: Option<i64> = None;
         let mut copy_toast: Option<String> = None;
-
         let panel_w = ui.available_width().max(200.0);
-        let mut resume_active_chat = false;
 
-        if self.show_home_dashboard || self.messages.is_empty() {
-            // === BEYOND-CHAT HOME WORKBENCH ===
-            ScrollArea::vertical()
-                .id_salt("workbench_home_scroll")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.set_width(panel_w);
-                    ui.set_max_width(panel_w);
-
-                    ui.add_space(4.0);
-                    self.render_command_bar(ctx, ui, true);
-
-                    // If there's an active open chat, let user jump right back into it in 1 click
-                    if !self.messages.is_empty() {
-                        ui.add_space(10.0);
-                        let last_user_q = self
-                            .messages
-                            .iter()
-                            .find(|m| m.role == ChatRole::User)
-                            .map(|m| m.text.as_str())
-                            .unwrap_or("Active conversation");
-                        egui::Frame::new()
-                            .fill(theme::ACCENT_SOFT)
-                            .stroke(Stroke::new(1.0_f32, theme::ACCENT))
-                            .corner_radius(CornerRadius::same(9))
-                            .inner_margin(Margin::symmetric(12, 8))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.vertical(|ui| {
-                                        ui.set_max_width((panel_w - 110.0).max(120.0));
-                                        ui.label(
-                                            RichText::new(if self.is_thinking {
-                                                "RUNNING IN BACKGROUND"
-                                            } else {
-                                                "CURRENT CHAT"
-                                            })
-                                            .size(10.0)
-                                            .strong()
-                                            .color(theme::ACCENT),
-                                        );
-                                        theme::wrap_label(
-                                            ui,
-                                            RichText::new(last_user_q)
-                                                .size(12.5)
-                                                .color(theme::TEXT_PRIMARY),
-                                        );
-                                    });
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if theme::primary_button(ui, "Resume").clicked() {
-                                                resume_active_chat = true;
-                                            }
-                                        },
-                                    );
-                                });
-                            });
-                    }
-
-                    ui.add_space(14.0);
-
-                    // 2x2 Actionable Live Bento Grid
-                    let tile_w = ((panel_w - 10.0) / 2.0).max(120.0);
-                    let health_dot = self.pulse_color();
-                    let health_metric = if self.pulse.recent_error_count > 0 {
-                        format!("{} alert(s)", self.pulse.recent_error_count)
-                    } else {
-                        "Healthy".into()
-                    };
-                    let health_sub = format!(
-                        "CPU {:.0}% · RAM {:.0}% · GPU {}",
-                        self.pulse.cpu_pct, self.pulse.ram_pct, self.pulse.gpu_short
-                    );
-
-                    let disk_dot = if self.pulse.disk_used_pct > 88.0 {
-                        theme::RED
-                    } else if self.pulse.disk_used_pct > 75.0 {
-                        theme::AMBER
-                    } else {
-                        theme::ACCENT
-                    };
-                    let disk_metric = format!("{:.0} GB free", self.pulse.disk_free_gb);
-                    let disk_sub = format!("{:.0}% used · Find hogs", self.pulse.disk_used_pct);
-
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
-                        if theme::bento_tile(
-                            ui,
-                            tile_w,
-                            health_dot,
-                            "System Health",
-                            &health_metric,
-                            &health_sub,
-                        )
-                        .clicked()
-                        {
-                            quick_prompt = Some(
-                                "Check recent crashes, errors, and anything slowing down my PC."
-                                    .into(),
-                            );
-                        }
-                        if theme::bento_tile(
-                            ui,
-                            tile_w,
-                            disk_dot,
-                            "Storage",
-                            &disk_metric,
-                            &disk_sub,
-                        )
-                        .clicked()
-                        {
-                            quick_prompt =
-                                Some("What is taking up the most disk space on my PC?".into());
-                        }
-                    });
-
-                    ui.add_space(10.0);
-
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
-                        let audio_short = self
-                            .profile
-                            .audio_stack
-                            .split(' ')
-                            .next()
-                            .unwrap_or("Audio");
-                        if theme::bento_tile(
-                            ui,
-                            tile_w,
-                            theme::GREEN,
-                            "Audio & Wi-Fi",
-                            audio_short,
-                            "Check mic, sound & network",
-                        )
-                        .clicked()
-                        {
-                            quick_prompt = Some(
-                                "Check my audio devices, microphone, and Wi-Fi / network status."
-                                    .into(),
-                            );
-                        }
-                        if theme::bento_tile(
-                            ui,
-                            tile_w,
-                            theme::ACCENT,
-                            "Find Files",
-                            "Instant search",
-                            "PDFs, docs & downloads",
-                        )
-                        .clicked()
-                        {
-                            quick_prompt = Some(
-                                "Show me my most recently modified PDF and document files.".into(),
-                            );
-                        }
-                    });
-
-                    // Active Undoable Change Banner
-                    if let Some(last_fix) = self
-                        .command_logs
-                        .iter()
-                        .find(|c| c.kind == "action" && c.status == "active")
-                        .cloned()
-                    {
-                        ui.add_space(14.0);
-                        egui::Frame::new()
-                            .fill(theme::BG_SURFACE)
-                            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-                            .corner_radius(CornerRadius::same(10))
-                            .inner_margin(Margin::symmetric(12, 9))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.vertical(|ui| {
-                                        ui.label(
-                                            RichText::new("LAST APPLIED FIX")
-                                                .size(10.0)
-                                                .strong()
-                                                .color(theme::TEXT_MUTED),
-                                        );
-                                        ui.label(
-                                            RichText::new(&last_fix.title)
-                                                .size(12.8)
-                                                .strong()
-                                                .color(theme::TEXT_PRIMARY),
-                                        );
-                                    });
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            let can_undo = last_fix.reversibility != "irreversible"
-                                                && (!last_fix.undo_command.trim().is_empty()
-                                                    || !last_fix.backups.is_empty());
-                                            if can_undo && ui.small_button("Undo").clicked() {
-                                                quick_undo_id = Some(last_fix.id);
-                                            }
-                                        },
-                                    );
-                                });
-                            });
-                    }
-
-                    // Recent Sessions quick-resume list
-                    if !self.conversations.is_empty() {
-                        ui.add_space(16.0);
-                        ui.label(
-                            RichText::new("RECENT")
-                                .size(10.5)
-                                .strong()
-                                .color(theme::TEXT_MUTED),
-                        );
-                        ui.add_space(4.0);
-                        for conv in self.conversations.iter().take(3) {
-                            let row = egui::Button::new(
-                                RichText::new(&conv.title)
-                                    .size(12.5)
-                                    .color(theme::TEXT_SECONDARY),
-                            )
-                            .fill(Color32::TRANSPARENT)
-                            .stroke(Stroke::NONE)
-                            .min_size(Vec2::new(panel_w, 28.0));
-                            if ui.add(row).clicked() {
-                                open_conv_id = Some(conv.id);
-                            }
-                        }
-                    }
-
-                    // Quiet keyboard shortcut hints + model prompt
-                    ui.add_space(16.0);
-                    ui.horizontal(|ui| {
-                        theme::kbd_hint(ui, "Ctrl+K");
-                        ui.label(RichText::new("focus").size(11.0).color(theme::TEXT_MUTED));
-                        ui.add_space(6.0);
-                        theme::kbd_hint(ui, "Ctrl+N");
-                        ui.label(RichText::new("new task").size(11.0).color(theme::TEXT_MUTED));
-                        if !self.config.has_any_model() {
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let key_btn = egui::Button::new(
-                                        RichText::new("Add AI model →")
-                                            .size(11.5)
-                                            .color(theme::ACCENT),
-                                    )
-                                    .fill(Color32::TRANSPARENT)
-                                    .stroke(Stroke::NONE);
-                                    if ui.add(key_btn).clicked() {
-                                        go_settings = true;
-                                    }
-                                },
-                            );
-                        }
-                    });
-                });
+        if self.messages.is_empty() && !self.is_thinking {
+            ui.add_space(36.0);
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    RichText::new("Ready to help")
+                        .size(16.0)
+                        .strong()
+                        .color(theme::TEXT_PRIMARY),
+                );
+                ui.add_space(6.0);
+                let mem_note = if self.memories.is_empty() {
+                    "Your PC specs are already loaded. Ask anything below.".to_string()
+                } else {
+                    format!(
+                        "Your PC specs and {} saved Memory note{} are already loaded.",
+                        self.memories.len(),
+                        if self.memories.len() == 1 { "" } else { "s" }
+                    )
+                };
+                theme::wrap_label(
+                    ui,
+                    RichText::new(mem_note)
+                        .size(12.5)
+                        .color(theme::TEXT_MUTED),
+                );
+            });
         } else {
-            // === STRUCTURED INCIDENT TIMELINE (Beyond-Chat Agentic Workbench) ===
+            // === STRUCTURED INCIDENT TIMELINE ===
             ScrollArea::vertical()
                 .id_salt("chat_scroll")
                 .auto_shrink([false, false])
@@ -1772,32 +1764,14 @@ impl ItGaiApp {
                 });
         }
 
-        if resume_active_chat {
-            self.show_home_dashboard = false;
-        }
         if let Some(t) = copy_toast {
             self.set_toast(t);
-        }
-        if go_settings {
-            self.tab = ActiveTab::Settings;
-        }
-        if let Some(cid) = open_conv_id {
-            self.open_saved_conversation(cid);
-        }
-        if let Some(uid) = quick_undo_id {
-            self.tab = ActiveTab::Logs;
-            self.logs_subtab = LogsSubTab::Commands;
-            self.request_undo_step(uid);
         }
         if approve_clicked {
             self.approve_pending_action(ctx);
         }
         if cancel_clicked {
             self.cancel_pending_action();
-        }
-        if let Some(prompt) = quick_prompt {
-            self.start_fresh_chat(String::new());
-            self.send_user_message(ctx, prompt);
         }
     }
 
@@ -2093,7 +2067,6 @@ impl ItGaiApp {
     }
 
     fn render_conversations_subtab(&mut self, ui: &mut egui::Ui) {
-        let mut open_id: Option<i64> = None;
         let mut delete_id: Option<i64> = None;
         let conv_w = ui.available_width().max(200.0);
 
@@ -2106,7 +2079,7 @@ impl ItGaiApp {
                 if self.conversations.is_empty() {
                     ui.add_space(20.0);
                     ui.label(
-                        RichText::new("No saved conversations yet.")
+                        RichText::new("No past chats logged yet.")
                             .size(13.0)
                             .color(theme::TEXT_MUTED),
                     );
@@ -2133,9 +2106,6 @@ impl ItGaiApp {
                                         if theme::danger_ghost_button(ui, "Delete").clicked() {
                                             delete_id = Some(c.id);
                                         }
-                                        if theme::ghost_button(ui, "Open").clicked() {
-                                            open_id = Some(c.id);
-                                        }
                                     },
                                 );
                             });
@@ -2147,15 +2117,39 @@ impl ItGaiApp {
                                     .size(13.5)
                                     .color(theme::TEXT_PRIMARY),
                             );
+                            ui.add_space(4.0);
+                            egui::CollapsingHeader::new(
+                                RichText::new("View transcript")
+                                    .size(11.5)
+                                    .color(theme::TEXT_MUTED),
+                            )
+                            .id_salt(format!("conv_view_{}", c.id))
+                            .show(ui, |ui| {
+                                if let Ok(msgs) = self.audit_store.load_conversation_messages(c.id) {
+                                    for m in msgs {
+                                        ui.add_space(4.0);
+                                        let who = if m.role == "user" { "You" } else { "IT gAI" };
+                                        let col = if m.role == "user" {
+                                            theme::ACCENT
+                                        } else {
+                                            theme::GREEN
+                                        };
+                                        ui.label(RichText::new(who).size(11.0).strong().color(col));
+                                        theme::wrap_label(
+                                            ui,
+                                            RichText::new(&m.text)
+                                                .size(12.0)
+                                                .color(theme::TEXT_SECONDARY),
+                                        );
+                                    }
+                                }
+                            });
                         });
                         ui.add_space(6.0);
                     }
                 }
             });
 
-        if let Some(id) = open_id {
-            self.open_saved_conversation(id);
-        }
         if let Some(id) = delete_id {
             let _ = self.audit_store.delete_conversation(id);
             if self.current_session_id == Some(id) {
@@ -3541,16 +3535,14 @@ impl eframe::App for ItGaiApp {
                 )
             });
             if ctrl_k {
-                self.tab = ActiveTab::Ask;
+                if self.tab != ActiveTab::Chat {
+                    self.tab = ActiveTab::Home;
+                }
                 self.focus_command_bar = true;
             }
             if ctrl_n {
-                self.tab = ActiveTab::Ask;
-                self.messages.clear();
-                self.current_session_id = None;
-                self.session_context = None;
-                self.pending_action = None;
-                self.show_home_dashboard = true;
+                self.archive_and_clear_chat(ctx);
+                self.tab = ActiveTab::Chat;
                 self.focus_command_bar = true;
             }
             if esc {
@@ -3578,9 +3570,8 @@ impl eframe::App for ItGaiApp {
                 self.render_header(ctx, ui);
             });
 
-        // On Home Workbench the Command Palette lives prominently at top;
-        // once inside an active incident, dock the follow-up bar cleanly at the bottom.
-        if self.tab == ActiveTab::Ask && !self.show_home_dashboard && !self.messages.is_empty() {
+        // On the dedicated Chat tab, always dock the chat input bar at the bottom.
+        if self.tab == ActiveTab::Chat {
             egui::TopBottomPanel::bottom("composer_panel")
                 .frame(
                     egui::Frame::new()
@@ -3600,7 +3591,8 @@ impl eframe::App for ItGaiApp {
                     .inner_margin(Margin::symmetric(16, 12)),
             )
             .show(ctx, |ui| match self.tab {
-                ActiveTab::Ask => self.render_ask_tab(ctx, ui),
+                ActiveTab::Home => self.render_home_tab(ctx, ui),
+                ActiveTab::Chat => self.render_chat_tab(ctx, ui),
                 ActiveTab::Logs => self.render_logs_tab(ctx, ui),
                 ActiveTab::Memory => self.render_memory_tab(ui),
                 ActiveTab::MyPc => self.render_mypc_tab(ctx, ui),
@@ -3758,6 +3750,61 @@ fn render_formatted_text(ui: &mut egui::Ui, text: &str, copy_toast: &mut Option<
     } else {
         flush_prose(ui, &mut prose_buf);
     }
+}
+
+/// Builds a compact plain-text transcript of a finished chat for Memory distillation.
+fn build_chat_transcript(messages: &[ChatMessage]) -> String {
+    let mut out = String::new();
+    for m in messages {
+        let who = if m.role == ChatRole::User {
+            "User"
+        } else {
+            "IT gAI"
+        };
+        let snippet: String = m.text.chars().take(600).collect();
+        out.push_str(&format!("{}: {}\n", who, snippet.trim()));
+        if let Some(ref act) = m.proposed_action {
+            let st = m.action_status.as_deref().unwrap_or("proposed");
+            out.push_str(&format!(
+                "  [Action ({}): {} — `{}`]\n",
+                st, act.title, act.command
+            ));
+        }
+    }
+    if out.len() > 4500 {
+        out.chars().take(4500).collect()
+    } else {
+        out
+    }
+}
+
+/// Offline / Local Mode fallback memory note when no Summary model is configured.
+fn build_local_fallback_memory(transcript: &str) -> Option<NewMemoryEntry> {
+    let first_user = transcript
+        .lines()
+        .find(|l| l.starts_with("User: "))
+        .map(|l| l.trim_start_matches("User: ").trim())
+        .unwrap_or("");
+    let last_assistant = transcript
+        .lines()
+        .rev()
+        .find(|l| l.starts_with("IT gAI: "))
+        .map(|l| l.trim_start_matches("IT gAI: ").trim())
+        .unwrap_or("");
+    if first_user.is_empty() || last_assistant.is_empty() {
+        return None;
+    }
+    let title: String = first_user.chars().take(72).collect();
+    let solution: String = last_assistant.chars().take(260).collect();
+    Some(NewMemoryEntry {
+        category: "note".into(),
+        title,
+        symptom: first_user.to_string(),
+        root_cause: String::new(),
+        solution,
+        revert_hint: String::new(),
+        tags: "chat-memory".into(),
+    })
 }
 
 /// Filters out Linux system submounts (`/etc`, `/var`, `/boot`, `/sysroot`) and deduplicates
