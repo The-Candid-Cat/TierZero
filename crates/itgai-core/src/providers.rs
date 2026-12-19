@@ -342,7 +342,11 @@ fn call_gemini(
         if status.is_success() {
             break;
         }
-        // Self-heal automatically on 404 (deprecated) or 503/429 (free-tier limit:0 or high demand)
+        let err_msg = payload["error"]["message"]
+            .as_str()
+            .unwrap_or("Gemini API error");
+
+        // Self-heal on 404 (deprecated), 503 (overload), or 429 (quota/free-tier limit: 0)
         let retryable = status == reqwest::StatusCode::NOT_FOUND
             || status == reqwest::StatusCode::SERVICE_UNAVAILABLE
             || status == reqwest::StatusCode::TOO_MANY_REQUESTS;
@@ -350,19 +354,31 @@ fn call_gemini(
             if fallback_candidates.is_empty() {
                 fallback_candidates = fetch_provider_models(ProviderKind::Gemini, &model.api_key);
             }
-            if let Some(next) = fallback_candidates
-                .iter()
-                .find(|m| !tried.contains(*m))
-                .cloned()
-            {
-                tried.push(next.clone());
-                model_id = next;
+            // If this key specifically hit `limit: 0` (no quota on paid tier), step down directly
+            // to flash/hydrogen/flash-lite instead of wasting retries on other paid-tier models.
+            let is_zero_quota = err_msg.contains("limit: 0");
+            let next = if is_zero_quota {
+                fallback_candidates
+                    .iter()
+                    .find(|m| {
+                        let l = m.to_lowercase();
+                        !tried.contains(*m)
+                            && (l.contains("flash") || l.contains("hydrogen"))
+                    })
+                    .or_else(|| fallback_candidates.iter().find(|m| !tried.contains(*m)))
+                    .cloned()
+            } else {
+                fallback_candidates
+                    .iter()
+                    .find(|m| !tried.contains(*m))
+                    .cloned()
+            };
+            if let Some(next_id) = next {
+                tried.push(next_id.clone());
+                model_id = next_id;
                 continue;
             }
         }
-        let err_msg = payload["error"]["message"]
-            .as_str()
-            .unwrap_or("Gemini API error");
         return Err(anyhow!("Gemini ({}): {}", status, err_msg));
     }
 
