@@ -1,3 +1,4 @@
+use crate::config::ProviderKind;
 use reqwest::blocking::Client;
 use serde_json::Value;
 use std::time::Duration;
@@ -131,15 +132,31 @@ pub fn resolve_local_v1_url(stored_url: &str) -> String {
     }
 }
 
-/// Fetches live Gemini model IDs for a given Gemini API key (supports both AIza and AQ. keys).
-pub fn fetch_gemini_models(api_key: &str) -> Vec<String> {
+/// Queries the provider's live `/models` endpoint using the user's API key so we always
+/// pick an actually available, non-deprecated model for that specific account — never stale defaults!
+pub fn fetch_provider_models(provider: ProviderKind, api_key: &str) -> Vec<String> {
+    let key = api_key.trim();
+    if key.is_empty() {
+        return Vec::new();
+    }
     let client = Client::builder()
         .timeout(Duration::from_secs(6))
         .build()
         .unwrap_or_else(|_| Client::new());
+
+    match provider {
+        ProviderKind::Gemini => fetch_gemini_live(&client, key),
+        ProviderKind::Anthropic => fetch_anthropic_live(&client, key),
+        ProviderKind::OpenAi => fetch_openai_live(&client, key),
+        ProviderKind::OpenRouter => fetch_openrouter_live(&client, key),
+        ProviderKind::LocalOpenAi => Vec::new(),
+    }
+}
+
+fn fetch_gemini_live(client: &Client, key: &str) -> Vec<String> {
     let Ok(resp) = client
         .get("https://generativelanguage.googleapis.com/v1beta/models")
-        .header("x-goog-api-key", api_key.trim())
+        .header("x-goog-api-key", key)
         .send()
     else {
         return Vec::new();
@@ -147,7 +164,7 @@ pub fn fetch_gemini_models(api_key: &str) -> Vec<String> {
     let Ok(val) = resp.json::<Value>() else {
         return Vec::new();
     };
-    val["models"]
+    let mut models: Vec<String> = val["models"]
         .as_array()
         .map(|arr| {
             arr.iter()
@@ -162,8 +179,155 @@ pub fn fetch_gemini_models(api_key: &str) -> Vec<String> {
                         .as_str()
                         .map(|n| n.trim_start_matches("models/").to_string())
                 })
-                .filter(|n| n.starts_with("gemini-"))
-                .take(12)
+                .filter(|n| {
+                    let l = n.to_lowercase();
+                    l.starts_with("gemini-")
+                        && !l.contains("embedding")
+                        && !l.contains("aqa")
+                        && !l.contains("tts")
+                        && !l.contains("image")
+                        && !l.contains("vision")
+                        && !l.contains("robotics")
+                        && !l.contains("computer-use")
+                        && !l.contains("1.0")
+                        && !l.contains("1.5")
+                        && !l.contains("2.0")
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // Prefer newest generation flash/flash-lite first (highest version, stable over exp/preview)
+    models.sort_by(|a, b| score_gemini_model(b).cmp(&score_gemini_model(a)));
+    models.truncate(10);
+    models
+}
+
+fn score_gemini_model(name: &str) -> (u32, u32, u32) {
+    let l = name.to_lowercase();
+    let mut major = 0u32;
+    let mut minor = 0u32;
+    if let Some(rest) = l.strip_prefix("gemini-") {
+        let ver_part = rest.split('-').next().unwrap_or("");
+        let mut nums = ver_part.split('.');
+        major = nums.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        minor = nums.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    }
+    let tier = if l.contains("flash") && !l.contains("lite") && !l.contains("exp") {
+        50
+    } else if l.contains("flash-lite") && !l.contains("exp") {
+        45
+    } else if l.contains("pro") && !l.contains("exp") {
+        35
+    } else if l.contains("flash") {
+        25
+    } else {
+        10
+    };
+    let penalty = if l.contains("preview") || l.contains("exp") {
+        0
+    } else {
+        10
+    };
+    (major * 100 + minor, tier + penalty, 0)
+}
+
+fn fetch_anthropic_live(client: &Client, key: &str) -> Vec<String> {
+    let Ok(resp) = client
+        .get("https://api.anthropic.com/v1/models")
+        .header("x-api-key", key)
+        .header("anthropic-version", "2023-06-01")
+        .send()
+    else {
+        return Vec::new();
+    };
+    let Ok(val) = resp.json::<Value>() else {
+        return Vec::new();
+    };
+    let mut models: Vec<String> = val["data"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| m["id"].as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    // Prioritize newest Sonnet, then Haiku, then Opus
+    models.sort_by_key(|m| {
+        if m.contains("sonnet") {
+            0
+        } else if m.contains("haiku") {
+            1
+        } else {
+            2
+        }
+    });
+    models.truncate(10);
+    models
+}
+
+fn fetch_openai_live(client: &Client, key: &str) -> Vec<String> {
+    let Ok(resp) = client
+        .get("https://api.openai.com/v1/models")
+        .header("Authorization", format!("Bearer {}", key))
+        .send()
+    else {
+        return Vec::new();
+    };
+    let Ok(val) = resp.json::<Value>() else {
+        return Vec::new();
+    };
+    let mut models: Vec<(i64, String)> = val["data"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| {
+                    let id = m["id"].as_str()?.to_string();
+                    let l = id.to_lowercase();
+                    let ok = (l.starts_with("gpt-") || l.starts_with("o3") || l.starts_with("o4"))
+                        && !l.contains("audio")
+                        && !l.contains("realtime")
+                        && !l.contains("tts")
+                        && !l.contains("transcribe")
+                        && !l.contains("image")
+                        && !l.contains("search")
+                        && !l.contains("instruct");
+                    if ok {
+                        let created = m["created"].as_i64().unwrap_or(0);
+                        Some((created, id))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    models.sort_by(|a, b| b.0.cmp(&a.0));
+    models.into_iter().map(|(_, id)| id).take(10).collect()
+}
+
+fn fetch_openrouter_live(client: &Client, key: &str) -> Vec<String> {
+    let Ok(resp) = client
+        .get("https://openrouter.ai/api/v1/models")
+        .header("Authorization", format!("Bearer {}", key))
+        .send()
+    else {
+        return Vec::new();
+    };
+    let Ok(val) = resp.json::<Value>() else {
+        return Vec::new();
+    };
+    val["data"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| m["id"].as_str().map(|s| s.to_string()))
+                .filter(|id| {
+                    id.starts_with("anthropic/claude")
+                        || id.starts_with("google/gemini")
+                        || id.starts_with("openai/gpt")
+                })
+                .take(10)
                 .collect()
         })
         .unwrap_or_default()

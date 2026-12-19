@@ -1,5 +1,5 @@
 use crate::config::{ModelEntry, ProviderKind};
-use crate::local_models::resolve_local_v1_url;
+use crate::local_models::{fetch_provider_models, resolve_local_v1_url};
 use crate::memory::NewMemoryEntry;
 use crate::tools::ProposedAction;
 use anyhow::{anyhow, Result};
@@ -313,25 +313,42 @@ fn call_gemini(
         }]);
     }
 
-    let model_id = model.model_name.trim().trim_start_matches("models/");
-    let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
-        model_id
-    );
+    let mut model_id = model
+        .model_name
+        .trim()
+        .trim_start_matches("models/")
+        .to_string();
+    let mut payload = Value::Null;
+    let mut status = reqwest::StatusCode::INTERNAL_SERVER_ERROR;
 
-    let resp = client
-        .post(&url)
-        .header("x-goog-api-key", model.api_key.trim())
-        .header("content-type", "application/json")
-        .json(&body)
-        .send()?;
+    for attempt in 0..2 {
+        let url = format!(
+            "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
+            model_id
+        );
+        let resp = client
+            .post(&url)
+            .header("x-goog-api-key", model.api_key.trim())
+            .header("content-type", "application/json")
+            .json(&body)
+            .send()?;
 
-    let status = resp.status();
-    let payload: Value = resp
-        .json()
-        .map_err(|e| anyhow!("Gemini response error (HTTP {}): {}", status, e))?;
+        status = resp.status();
+        payload = resp
+            .json()
+            .map_err(|e| anyhow!("Gemini response error (HTTP {}): {}", status, e))?;
 
-    if !status.is_success() {
+        if status.is_success() {
+            break;
+        }
+        // Self-heal automatically if a model was deprecated (404) by querying live models for this key
+        if attempt == 0 && status == reqwest::StatusCode::NOT_FOUND {
+            let live = fetch_provider_models(ProviderKind::Gemini, &model.api_key);
+            if let Some(best) = live.into_iter().find(|m| m != &model_id) {
+                model_id = best;
+                continue;
+            }
+        }
         let err_msg = payload["error"]["message"]
             .as_str()
             .unwrap_or("Gemini API error");

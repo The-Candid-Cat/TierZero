@@ -3,7 +3,7 @@ use egui::{Color32, CornerRadius, Margin, RichText, ScrollArea, Stroke, Vec2, Vi
 use itgai_core::memory::NewMemoryEntry;
 use itgai_core::{
     default_model_for_provider, detect_provider_from_key, discover_local_models,
-    execute_approved_action, fetch_gemini_models, load_shell_history, open_path_in_file_manager,
+    execute_approved_action, fetch_provider_models, load_shell_history, open_path_in_file_manager,
     read_clipboard_text, redact_secrets, AgentResponse, AppConfig, AuditStore, ChatMessage,
     ChatRole, ClaudeEngine, CommandLogEntry, ConversationSummary, CostTracker, HealthPulse,
     LocalDiscoveryResult, MachineProfile, MemoryEntry, MemoryStore, ModelEntry, NewCommandLog,
@@ -89,6 +89,8 @@ pub struct ItGaiApp {
     new_api_model: String,
     show_api_key: bool,
     fetched_remote_models: Vec<String>,
+    is_fetching_remote: bool,
+    last_probed_key: String,
 
     new_local_name: String,
     new_local_url: String,
@@ -184,6 +186,8 @@ impl ItGaiApp {
             new_api_model: String::new(),
             show_api_key: false,
             fetched_remote_models: Vec::new(),
+            is_fetching_remote: false,
+            last_probed_key: String::new(),
             new_local_name: String::new(),
             new_local_url: "default".into(),
             new_local_model: String::new(),
@@ -458,11 +462,10 @@ impl ItGaiApp {
                     }
                 }
                 WorkerEvent::RemoteModelsFetched(models) => {
+                    self.is_fetching_remote = false;
                     self.fetched_remote_models = models;
                     if let Some(first) = self.fetched_remote_models.first() {
-                        if self.new_api_model.trim().is_empty() {
-                            self.new_api_model = first.clone();
-                        }
+                        self.new_api_model = first.clone();
                     }
                 }
                 WorkerEvent::UndoDone(res) => {
@@ -2140,6 +2143,18 @@ impl ItGaiApp {
                                             detect_provider_from_key(&self.new_api_key);
                                         self.new_api_provider = prov;
                                         self.new_api_model = default_model.to_string();
+                                        let trimmed = self.new_api_key.trim().to_string();
+                                        if trimmed.len() >= 20 && trimmed != self.last_probed_key {
+                                            self.last_probed_key = trimmed.clone();
+                                            self.is_fetching_remote = true;
+                                            let tx = self.tx.clone();
+                                            let rctx = ctx.clone();
+                                            thread::spawn(move || {
+                                                let list = fetch_provider_models(prov, &trimmed);
+                                                let _ = tx.send(WorkerEvent::RemoteModelsFetched(list));
+                                                rctx.request_repaint();
+                                            });
+                                        }
                                     }
                                 });
                                 if ui
@@ -2171,17 +2186,30 @@ impl ItGaiApp {
                                         self.new_api_model =
                                             default_model_for_provider(prov).to_string();
                                         self.fetched_remote_models.clear();
+                                        let trimmed = self.new_api_key.trim().to_string();
+                                        if trimmed.len() >= 20 {
+                                            self.is_fetching_remote = true;
+                                            let tx = self.tx.clone();
+                                            let rctx = ctx.clone();
+                                            thread::spawn(move || {
+                                                let list = fetch_provider_models(prov, &trimmed);
+                                                let _ = tx.send(WorkerEvent::RemoteModelsFetched(list));
+                                                rctx.request_repaint();
+                                            });
+                                        }
                                     }
                                 }
-                                if self.new_api_provider == ProviderKind::Gemini
-                                    && !self.new_api_key.trim().is_empty()
-                                {
-                                    if ui.small_button("Fetch models").clicked() {
-                                        let key = self.new_api_key.clone();
+                                if !self.new_api_key.trim().is_empty() {
+                                    if self.is_fetching_remote {
+                                        ui.spinner();
+                                    } else if ui.small_button("Detect latest").clicked() {
+                                        let prov = self.new_api_provider;
+                                        let key = self.new_api_key.trim().to_string();
+                                        self.is_fetching_remote = true;
                                         let tx = self.tx.clone();
                                         let rctx = ctx.clone();
                                         thread::spawn(move || {
-                                            let list = fetch_gemini_models(&key);
+                                            let list = fetch_provider_models(prov, &key);
                                             let _ =
                                                 tx.send(WorkerEvent::RemoteModelsFetched(list));
                                             rctx.request_repaint();

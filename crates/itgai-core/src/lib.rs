@@ -20,7 +20,7 @@ pub use config::{
     default_model_for_provider, detect_provider_from_key, AppConfig, ModelEntry, ModelRouting,
     ProviderKind, RoutingRole,
 };
-pub use local_models::{discover_local_models, fetch_gemini_models, LocalDiscoveryResult};
+pub use local_models::{discover_local_models, fetch_provider_models, LocalDiscoveryResult};
 pub use memory::{MemoryEntry, MemoryStore};
 pub use profile::MachineProfile;
 pub use redact::redact_secrets;
