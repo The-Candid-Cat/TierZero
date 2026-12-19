@@ -17,6 +17,9 @@ pub struct HealthPulse {
     pub ram_used_gb: f64,
     pub ram_total_gb: f64,
     pub ram_pct: f32,
+    pub gpu_summary: String,
+    pub disk_free_gb: f64,
+    pub disk_used_pct: f32,
     pub top_ram_process: String,
     pub recent_error_count: usize,
     /// "healthy" | "warn" | "alert"
@@ -255,6 +258,8 @@ pub fn sample_health_pulse() -> HealthPulse {
     };
 
     let recent_error_count = quick_recent_crash_count();
+    let gpu_summary = sample_gpu_summary();
+    let (disk_free_gb, disk_used_pct) = sample_primary_disk();
 
     let (status, summary) = if recent_error_count > 0 {
         (
@@ -265,10 +270,13 @@ pub fn sample_health_pulse() -> HealthPulse {
                 if recent_error_count == 1 { "" } else { "s" }
             ),
         )
-    } else if ram_pct > 88.0 {
+    } else if ram_pct > 88.0 || cpu_pct > 88.0 || disk_used_pct > 92.0 {
         (
             "warn".to_string(),
-            format!("Memory pressure ({:.0}% RAM used)", ram_pct),
+            format!(
+                "High load: CPU {:.0}% · RAM {:.0}% · Disk {:.0}%",
+                cpu_pct, ram_pct, disk_used_pct
+            ),
         )
     } else {
         ("healthy".to_string(), "System looks healthy".to_string())
@@ -279,10 +287,87 @@ pub fn sample_health_pulse() -> HealthPulse {
         ram_used_gb,
         ram_total_gb,
         ram_pct,
+        gpu_summary,
+        disk_free_gb,
+        disk_used_pct,
         top_ram_process: String::new(),
         recent_error_count,
         status,
         summary,
+    }
+}
+
+fn sample_primary_disk() -> (f64, f32) {
+    let disks = Disks::new_with_refreshed_list();
+    let home = dirs_home();
+    let mut best: Option<(f64, f32)> = None;
+    for d in &disks {
+        let total = d.total_space();
+        if total < 2 * 1024 * 1024 * 1024 {
+            continue;
+        }
+        let mount = d.mount_point();
+        let free = d.available_space();
+        let free_gb = (free as f64) / (1024.0 * 1024.0 * 1024.0);
+        let used_pct = (((total - free) as f64 / total as f64) * 100.0) as f32;
+        if home.starts_with(mount) && mount != Path::new("/") {
+            return (free_gb, used_pct);
+        }
+        if best.is_none() || mount == Path::new("/") {
+            best = Some((free_gb, used_pct));
+        }
+    }
+    best.unwrap_or((0.0, 0.0))
+}
+
+fn sample_gpu_summary() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        let mut parts = Vec::new();
+        // Check NVIDIA via nvidia-smi (fast query, ~15ms)
+        if let Ok(out) = Command::new("nvidia-smi")
+            .args([
+                "--query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu",
+                "--format=csv,noheader,nounits",
+            ])
+            .output()
+        {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout);
+                if let Some(line) = s.lines().next() {
+                    let cols: Vec<&str> = line.split(',').map(|c| c.trim()).collect();
+                    if cols.len() >= 4 {
+                        let temp = cols[3].split('.').next().unwrap_or(cols[3]);
+                        parts.push(format!(
+                            "NVIDIA {}% ({}/{}MB, {}°C)",
+                            cols[0], cols[1], cols[2], temp
+                        ));
+                    }
+                }
+            }
+        }
+        // Check AMD/Intel DRM busy percent via sysfs (instant file read)
+        if let Ok(entries) = fs::read_dir("/sys/class/drm") {
+            for e in entries.flatten() {
+                let busy = e.path().join("device/gpu_busy_percent");
+                if let Ok(val) = fs::read_to_string(&busy) {
+                    let pct = val.trim();
+                    if !pct.is_empty() && pct.chars().all(|c| c.is_ascii_digit()) {
+                        parts.push(format!("iGPU {}%", pct));
+                        break;
+                    }
+                }
+            }
+        }
+        if parts.is_empty() {
+            "n/a".into()
+        } else {
+            parts.join(" · ")
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        "n/a".into()
     }
 }
 

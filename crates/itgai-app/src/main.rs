@@ -14,13 +14,16 @@ fn main() -> eframe::Result<()> {
         println!("{}", profile.to_prompt_context());
         println!("=== Live Health Pulse ===");
         println!(
-            "Status: {} ({}) | CPU: {:.1}% | RAM: {:.1}/{:.1} GB ({:.0}%)",
+            "Status: {} ({}) | CPU: {:.1}% | RAM: {:.1}/{:.1} GB ({:.0}%) | Disk: {:.1} GB free ({:.0}% used) | GPU: {}",
             pulse.status,
             pulse.summary,
             pulse.cpu_pct,
             pulse.ram_used_gb,
             pulse.ram_total_gb,
-            pulse.ram_pct
+            pulse.ram_pct,
+            pulse.disk_free_gb,
+            pulse.disk_used_pct,
+            pulse.gpu_summary
         );
         return Ok(());
     }

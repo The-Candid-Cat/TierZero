@@ -3,6 +3,7 @@ use crate::redact::redact_secrets;
 use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
 use std::fs;
+#[cfg(target_os = "windows")]
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

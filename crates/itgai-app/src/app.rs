@@ -121,6 +121,9 @@ impl ItGaiApp {
             ram_used_gb: 0.0,
             ram_total_gb: profile.total_ram_gb,
             ram_pct: 0.0,
+            gpu_summary: "checking…".into(),
+            disk_free_gb: 0.0,
+            disk_used_pct: 0.0,
             top_ram_process: String::new(),
             recent_error_count: 0,
             status: "healthy".into(),
@@ -502,7 +505,7 @@ impl ItGaiApp {
     fn toggle_mini_mode(&mut self, ctx: &egui::Context) {
         self.mini_mode = !self.mini_mode;
         if self.mini_mode {
-            ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(240.0, 48.0)));
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(300.0, 48.0)));
         } else {
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(480.0, 700.0)));
         }
@@ -530,11 +533,14 @@ impl ItGaiApp {
                     let status_text = if self.pulse.recent_error_count > 0 {
                         format!("{} alert", self.pulse.recent_error_count)
                     } else {
-                        "Ready".into()
+                        format!(
+                            "CPU {:.0}% · RAM {:.0}% · Disk {:.0}%",
+                            self.pulse.cpu_pct, self.pulse.ram_pct, self.pulse.disk_used_pct
+                        )
                     };
                     ui.label(
                         RichText::new(status_text)
-                            .size(11.5)
+                            .size(11.0)
                             .color(theme::TEXT_SECONDARY),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -668,6 +674,32 @@ impl ItGaiApp {
                     }
                 }
             });
+        });
+
+        ui.add_space(4.0);
+
+        // Compact live health strip (CPU · RAM · Disk · GPU)
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "CPU {:.0}%  ·  RAM {:.1}/{:.1} GB  ·  Disk {:.0}%  ·  GPU: {}",
+                    self.pulse.cpu_pct,
+                    self.pulse.ram_used_gb,
+                    self.pulse.ram_total_gb,
+                    self.pulse.disk_used_pct,
+                    self.pulse.gpu_summary
+                ))
+                .size(11.0)
+                .color(theme::TEXT_SECONDARY),
+            );
+            if self.pulse.recent_error_count > 0 {
+                theme::badge(
+                    ui,
+                    &format!("{} alert(s)", self.pulse.recent_error_count),
+                    theme::RED,
+                    theme::RED_SOFT,
+                );
+            }
         });
 
         ui.add_space(6.0);
@@ -980,19 +1012,12 @@ impl ItGaiApp {
                                                     theme::RED,
                                                     theme::RED_SOFT,
                                                 );
-                                            } else if action.reversibility == "trivial_reversible" {
-                                                theme::badge(
-                                                    ui,
-                                                    "TRIVIAL · UNDOABLE",
-                                                    theme::GREEN,
-                                                    theme::GREEN_SOFT,
-                                                );
                                             } else {
                                                 theme::badge(
                                                     ui,
                                                     "REVERSIBLE · UNDOABLE",
-                                                    theme::ACCENT,
-                                                    theme::ACCENT_SOFT,
+                                                    theme::GREEN,
+                                                    theme::GREEN_SOFT,
                                                 );
                                             }
                                             if action.needs_admin {
@@ -2045,11 +2070,18 @@ impl ItGaiApp {
 
             theme::card_frame(theme::BG_CARD).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new("Hardware & Stack").strong().size(13.0));
+                ui.label(RichText::new("Hardware & Live Health").strong().size(13.0));
                 ui.label(
                     RichText::new(format!(
-                        "CPU: {} ({} cores) · RAM: {:.1} GB",
-                        self.profile.cpu_brand, self.profile.cpu_cores, self.profile.total_ram_gb
+                        "CPU: {} ({} cores) — {:.0}% active",
+                        self.profile.cpu_brand, self.profile.cpu_cores, self.pulse.cpu_pct
+                    ))
+                    .size(12.0),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "RAM: {:.1} GB / {:.1} GB ({:.0}% used)",
+                        self.pulse.ram_used_gb, self.profile.total_ram_gb, self.pulse.ram_pct
                     ))
                     .size(12.0),
                 );
@@ -2060,6 +2092,11 @@ impl ItGaiApp {
                             .color(theme::TEXT_SECONDARY),
                     );
                 }
+                ui.label(
+                    RichText::new(format!("GPU live: {}", self.pulse.gpu_summary))
+                        .size(12.0)
+                        .color(theme::ACCENT),
+                );
                 ui.label(RichText::new(format!("Audio: {}", self.profile.audio_stack)).size(12.0));
                 ui.label(
                     RichText::new(format!("Network: {}", self.profile.network_stack)).size(12.0),
@@ -2190,8 +2227,8 @@ impl ItGaiApp {
                     }
                     if ui
                         .checkbox(
-                            &mut self.config.auto_run_trivial_reversible,
-                            "Auto-run trivial reversible fixes without asking (irreversible ALWAYS requires approval)",
+                            &mut self.config.auto_run_reversible,
+                            "Auto-run all fixes except severe / irreversible commands (every run is logged & undoable)",
                         )
                         .changed()
                     {

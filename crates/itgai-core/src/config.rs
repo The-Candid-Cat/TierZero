@@ -44,9 +44,9 @@ pub struct AppConfig {
     pub technical_mode: bool,
     /// Enables Claude Extended Thinking before concluding
     pub extended_thinking: bool,
-    /// When true, trivial reversible actions auto-run and log with 1-click Undo;
-    /// irreversible actions ALWAYS require explicit approval.
-    pub auto_run_trivial_reversible: bool,
+    /// When true, Claude auto-runs all reversible fixes (logged + undoable) and ONLY
+    /// pauses for approval on severe / irreversible commands.
+    pub auto_run_reversible: bool,
     /// Default lookback days for Your Terminal History
     pub shell_history_days: u32,
 }
@@ -63,7 +63,7 @@ impl Default for AppConfig {
             redaction_enabled: true,
             technical_mode: false,
             extended_thinking: true,
-            auto_run_trivial_reversible: false,
+            auto_run_reversible: false,
             shell_history_days: 7,
         }
     }

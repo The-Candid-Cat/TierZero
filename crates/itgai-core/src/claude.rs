@@ -454,11 +454,11 @@ impl ClaudeEngine {
                     depends_on_action_id: input["depends_on_action_id"].as_i64(),
                 };
 
-                // Optional auto-run ONLY for trivial reversible actions with a real undo command when enabled
-                let can_auto_run = config.auto_run_trivial_reversible
-                    && reversibility == "trivial_reversible"
-                    && !needs_admin
-                    && !undo_command.trim().is_empty();
+                // Auto-run ALL reversible fixes when user enabled auto_run_reversible;
+                // irreversible / severe-loss commands ALWAYS pause for explicit approval!
+                let is_irreversible =
+                    reversibility == "irreversible" || severity == "catastrophic";
+                let can_auto_run = config.auto_run_reversible && !is_irreversible;
 
                 if can_auto_run {
                     let exec = tools::execute_approved_action(&action);
@@ -493,9 +493,9 @@ impl ClaudeEngine {
                     let act_id = logged.map(|l| l.id).unwrap_or(0);
 
                     traces.push(ToolTrace {
-                        tool_name: "auto_trivial_fix".into(),
+                        tool_name: "auto_reversible_fix".into(),
                         command: Some(action.command.clone()),
-                        summary: format!("Auto-ran trivial reversible fix #{} (undoable)", act_id),
+                        summary: format!("Auto-ran reversible fix #{} (logged & undoable)", act_id),
                         raw_output: clean_out.clone(),
                     });
 
@@ -505,7 +505,7 @@ impl ClaudeEngine {
                             "type": "tool_result",
                             "tool_use_id": tool_use_id,
                             "content": format!(
-                                "Trivial reversible action #{} executed automatically (can be undone anytime).\nExit code: {}\nSuccess: {}\nOutput:\n{}",
+                                "Reversible action #{} executed automatically per user preference (logged & undoable).\nExit code: {}\nSuccess: {}\nOutput:\n{}",
                                 act_id, exec.exit_code, exec.success, clean_out
                             )
                         }]
@@ -777,7 +777,7 @@ impl ClaudeEngine {
                     explanation: "Refreshes your audio system (PipeWire & WirePlumber) to unstick muted mics, silent speakers, or Bluetooth audio glitches — no reboot required.".into(),
                     consequence_plain: "Audio will pause for about 1 second and then come right back. Completely safe and trivial.".into(),
                     command: "systemctl --user restart pipewire pipewire-pulse wireplumber".into(),
-                    reversibility: "trivial_reversible".into(),
+                    reversibility: "reversible".into(),
                     severity: "trivial".into(),
                     needs_admin: false,
                     undo_command: "systemctl --user restart pipewire pipewire-pulse wireplumber".into(),
@@ -1118,17 +1118,28 @@ fn build_system_blocks(
          2. INVESTIGATE DIRECTLY IN THE TERMINAL (AUTO-RUN, NO APPROVAL NEEDED): You have `run_terminal_readonly` which lets you type ANY read-only terminal command directly (`journalctl`, `dmesg`, `lspci -k`, `lsusb`, `wpctl`, `nmcli`, `systemctl status`, `cat` config files, `ss`, `flatpak list`, `rpm-ostree status`, PowerShell `Get-*`, etc.) and read the real output immediately. Always supply a clear `reason` explaining why you ran the command (it is saved to the user's audit log).\n\
          3. REASON THOROUGHLY BEFORE CONCLUDING: Never jump to short-sighted conclusions. Verify hypotheses with read-only checks first.\n\
          4. PROPOSING CHANGES (`propose_action`) — CALIBRATE SEVERITY & REVERSIBILITY HONESTLY:\n\
-            - Treat trivial reversible fixes (e.g., restarting PipeWire audio, toggling a reversible setting) as `trivial_reversible` / `trivial` and ALWAYS provide a clean, exact `undo_command` so the user can undo any step later.\n\
-            - For moderate reversible changes, mark `reversible` / `moderate` and ALWAYS provide an exact `undo_command`.\n\
-            - If a command is IRREVERSIBLE or destructive (e.g., deleting data permanently, wiping a disk, `rm -rf`, modifying boot/OS), mark `reversibility: \"irreversible\"` and `severity: \"severe\"` or `\"catastrophic\"`, and write a crystal-clear, unvarnished plain-English `consequence_plain` explaining EXACTLY what will happen the moment it runs (e.g., \"The moment this command runs, your operating system files will be wiped and the computer will immediately become unusable.\").\n\
+            - If an action can be cleanly reversed (restarting a service, changing a setting, editing a config, installing/uninstalling an app), mark `reversibility: \"reversible\"` and ALWAYS provide an exact runnable `undo_command` so the user can undo any step later. Set `severity` honestly (`trivial` for routine fixes, `moderate` for config/service changes).\n\
+            - If a command can cause IRREVERSIBLE loss or severe harm (e.g., permanently deleting files, wiping disks, `rm -rf`, breaking OS/boot), mark `reversibility: \"irreversible\"` and `severity: \"severe\"` or `\"catastrophic\"`, and write a crystal-clear, unvarnished plain-English `consequence_plain` explaining EXACTLY what happens the moment it runs (e.g., \"The moment this command runs, your operating system files will be wiped and the computer will immediately become unusable.\").\n\
             - If a change builds on an earlier active IT gAI step ID (from Recent IT gAI Command Log), set `depends_on_action_id`.\n\
          5. NEVER FORGET LAST NIGHT: After applying a lasting fix, setting, or device workaround, call `save_memory` with symptom, root cause, exact fix, and undo hint.",
         style_rule
     );
 
+    let pulse = tools::sample_health_pulse();
     let mut live_context = String::new();
-    live_context.push_str("## 1. LIVING MACHINE PROFILE (Auto-discovered)\n");
+    live_context.push_str("## 1. LIVING MACHINE PROFILE & LIVE HEALTH\n");
     live_context.push_str(&profile.to_prompt_context());
+    live_context.push_str(&format!(
+        "- Live snapshot right now: CPU {:.0}% | RAM {:.1}/{:.1} GB ({:.0}%) | GPU: {} | Primary Disk: {:.1} GB free ({:.0}% used) | Recent critical errors (15m): {}\n",
+        pulse.cpu_pct,
+        pulse.ram_used_gb,
+        pulse.ram_total_gb,
+        pulse.ram_pct,
+        pulse.gpu_summary,
+        pulse.disk_free_gb,
+        pulse.disk_used_pct,
+        pulse.recent_error_count
+    ));
     live_context.push_str("\n## 2. MACHINE MEMORY LEDGER (Past fixes, settings & workarounds)\n");
     live_context.push_str(&memory.to_prompt_context(25));
     live_context.push_str("\n## 3. RECENT IT gAI COMMAND & ACTION LOG (What IT gAI already did)\n");
@@ -1235,7 +1246,7 @@ fn build_tools_schema() -> Value {
                     "explanation": { "type": "string", "description": "Plain-English explanation of what this fix does" },
                     "consequence_plain": { "type": "string", "description": "Clear plain-English description of the immediate impact when this runs (especially explicit for irreversible/catastrophic commands)" },
                     "command": { "type": "string", "description": "Exact terminal command to execute" },
-                    "reversibility": { "type": "string", "enum": ["trivial_reversible", "reversible", "irreversible"] },
+                    "reversibility": { "type": "string", "enum": ["reversible", "irreversible"] },
                     "severity": { "type": "string", "enum": ["trivial", "moderate", "severe", "catastrophic"] },
                     "needs_admin": { "type": "boolean" },
                     "undo_command": { "type": "string", "description": "Exact command to cleanly undo this step (empty only if irreversible)" },
