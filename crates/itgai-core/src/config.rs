@@ -24,8 +24,8 @@ impl ModelMode {
     pub fn label(self) -> &'static str {
         match self {
             Self::Auto => "Auto (Smart routing)",
-            Self::Fast => "Fast (Claude Haiku)",
-            Self::Deep => "Deep (Claude Sonnet)",
+            Self::Fast => "Fast (Claude Haiku 4.5)",
+            Self::Deep => "Deep (Claude Sonnet 4.6)",
         }
     }
 }
@@ -40,6 +40,15 @@ pub struct AppConfig {
     pub team_cheat_sheet: String,
     pub always_on_top: bool,
     pub redaction_enabled: bool,
+    /// False = Plain English (default), True = Technical language default
+    pub technical_mode: bool,
+    /// Enables Claude Extended Thinking before concluding
+    pub extended_thinking: bool,
+    /// When true, trivial reversible actions auto-run and log with 1-click Undo;
+    /// irreversible actions ALWAYS require explicit approval.
+    pub auto_run_trivial_reversible: bool,
+    /// Default lookback days for Your Terminal History
+    pub shell_history_days: u32,
 }
 
 impl Default for AppConfig {
@@ -52,6 +61,10 @@ impl Default for AppConfig {
             team_cheat_sheet: String::new(),
             always_on_top: true,
             redaction_enabled: true,
+            technical_mode: false,
+            extended_thinking: true,
+            auto_run_trivial_reversible: false,
+            shell_history_days: 7,
         }
     }
 }
@@ -86,6 +99,9 @@ impl AppConfig {
                 }
                 if cfg.deep_model.trim().is_empty() {
                     cfg.deep_model = DEFAULT_DEEP_MODEL.to_string();
+                }
+                if cfg.shell_history_days == 0 {
+                    cfg.shell_history_days = 7;
                 }
                 return cfg;
             }

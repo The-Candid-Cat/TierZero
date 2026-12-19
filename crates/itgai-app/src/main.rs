@@ -35,8 +35,8 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_title("IT gAI — Desktop IT Helper")
-            .with_inner_size(Vec2::new(460.0, 680.0))
-            .with_min_inner_size(Vec2::new(260.0, 48.0))
+            .with_inner_size(Vec2::new(480.0, 700.0))
+            .with_min_inner_size(Vec2::new(230.0, 48.0))
             .with_window_level(window_level)
             .with_icon(build_app_icon()),
         ..Default::default()

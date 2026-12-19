@@ -2,10 +2,12 @@ use crate::config::dirs_home;
 use anyhow::Result;
 use chrono::{DateTime, Local};
 use ignore::WalkBuilder;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant, SystemTime};
 use sysinfo::{Disks, System};
 
@@ -36,11 +38,20 @@ pub struct ProposedAction {
     pub id: String,
     pub title: String,
     pub explanation: String,
+    /// Stark plain-English description of what happens the moment this runs
+    pub consequence_plain: String,
     pub command: String,
-    /// "low" | "medium" | "high"
-    pub risk_level: String,
+    /// "trivial_reversible" | "reversible" | "irreversible"
+    pub reversibility: String,
+    /// "trivial" | "moderate" | "severe" | "catastrophic"
+    pub severity: String,
     pub needs_admin: bool,
+    /// Exact command to undo this change (empty if irreversible)
+    pub undo_command: String,
+    /// Plain-English explanation of how to undo
     pub undo_hint: String,
+    /// Optional ID of an earlier IT gAI logged action that this builds on
+    pub depends_on_action_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,13 +61,187 @@ pub struct ActionExecutionResult {
     pub output: String,
 }
 
+// --- Read-Only Safety Guardrail for Direct Terminal Execution ---
+
+static WRITE_REDIRECT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    // Matches shell redirection to files, ignoring safe `2>/dev/null` and `2>&1`
+    Regex::new(r"(?:^|[^0-9])(?:>>|>\|?|&>|1>)").unwrap()
+});
+
+static DANGEROUS_TOKENS_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:^|[;&|`(\s])(rm|rmdir|mv|cp|dd|mkfs|mkfs\.\w+|fdisk|parted|shred|truncate|wipefs|chmod|chown|chgrp|kill|pkill|killall|sudo|pkexec|su|doas|reboot|shutdown|poweroff|halt|init|tee|touch|mkdir|ln|unlink|install|mount|umount|useradd|userdel|usermod|passwd|crontab|iptables|nft|ufw|del|erase|rd|format|diskpart|reg\s+(?:add|delete|import)|set-item|remove-item|new-item|clear-content|set-content|add-content|out-file|stop-process|stop-service|restart-service|start-service|stop-computer|restart-computer)(?:$|[;&|)\s])",
+    )
+    .unwrap()
+});
+
+static MUTATING_SUBCMDS_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:systemctl\s+(?:--user\s+)?(?:start|stop|restart|reload|enable|disable|mask|unmask|daemon-reload|isolate)|(?:dnf|apt|apt-get|pacman|zypper|brew|flatpak|rpm-ostree|pip|pip3|npm|cargo|winget|choco|scoop)\s+(?:install|remove|uninstall|erase|upgrade|update|purge|autoremove|override|reset|rollback|rebase)|git\s+(?:commit|push|pull|reset|clean|checkout|switch|merge|rebase|rm|mv|stash\s+drop)|sed\s+-i|perl\s+-i|nmcli\s+(?:con|connection|dev|device|radio)\s+(?:up|down|add|delete|modify|disconnect|connect|wifi\s+connect|on|off)|wpctl\s+set-|pactl\s+set-|gsettings\s+set|dconf\s+write|fwupdmgr\s+update|ujust\s+)\b",
+    )
+    .unwrap()
+});
+
+/// Verifies whether a terminal command is safe to auto-run as strictly read-only.
+/// Returns `Ok(())` if read-only, or `Err(reason)` if it could modify system state.
+pub fn validate_readonly_command(command: &str) -> std::result::Result<(), String> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return Err("Empty command.".into());
+    }
+
+    // Strip benign `2>/dev/null` and `2>&1` before checking for file redirections
+    let stripped = trimmed
+        .replace("2>/dev/null", "")
+        .replace("2> /dev/null", "")
+        .replace("2>&1", "");
+
+    if WRITE_REDIRECT_RE.is_match(&stripped) {
+        return Err(
+            "Command writes to a file via shell redirection ('>' / '>>'). Use propose_action instead."
+                .into(),
+        );
+    }
+
+    if let Some(m) = DANGEROUS_TOKENS_RE.find(&stripped) {
+        return Err(format!(
+            "Command contains state-changing or privileged operation ('{}'). Read-only terminal runner only allows inspection commands; use propose_action instead.",
+            m.as_str().trim()
+        ));
+    }
+
+    if let Some(m) = MUTATING_SUBCMDS_RE.find(&stripped) {
+        return Err(format!(
+            "Command mutates system state ('{}'). Use propose_action instead so it is properly tracked and undoable.",
+            m.as_str().trim()
+        ));
+    }
+
+    Ok(())
+}
+
+/// Runs any validated read-only command directly in the system terminal with a 15s timeout.
+pub fn run_readonly_terminal_command(
+    command: &str,
+) -> std::result::Result<ActionExecutionResult, String> {
+    validate_readonly_command(command)?;
+    Ok(execute_shell_command(command, false, 15))
+}
+
+/// Executes a shell command (Linux `sh -c` / `pkexec`, Windows PowerShell) with timeout.
+pub fn execute_shell_command(
+    command: &str,
+    needs_admin: bool,
+    timeout_secs: u64,
+) -> ActionExecutionResult {
+    #[cfg(target_os = "linux")]
+    let mut child = if needs_admin {
+        Command::new("pkexec")
+            .args(["sh", "-c", command])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+    } else {
+        Command::new("sh")
+            .args(["-c", command])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+    };
+
+    #[cfg(target_os = "windows")]
+    let mut child = {
+        let _ = needs_admin;
+        Command::new("powershell")
+            .args(["-NoProfile", "-Command", command])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+    };
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    let mut child = {
+        let _ = needs_admin;
+        Command::new("sh")
+            .args(["-c", command])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+    };
+
+    match child {
+        Err(e) => ActionExecutionResult {
+            success: false,
+            exit_code: -1,
+            output: format!("Failed to start command: {}", e),
+        },
+        Ok(ref mut c) => {
+            let start = Instant::now();
+            let timeout = Duration::from_secs(timeout_secs);
+            loop {
+                match c.try_wait() {
+                    Ok(Some(status)) => {
+                        let mut stdout = String::new();
+                        let mut stderr = String::new();
+                        if let Some(mut s) = c.stdout.take() {
+                            use std::io::Read;
+                            let _ = s.read_to_string(&mut stdout);
+                        }
+                        if let Some(mut s) = c.stderr.take() {
+                            use std::io::Read;
+                            let _ = s.read_to_string(&mut stderr);
+                        }
+                        let combined = match (stdout.trim().is_empty(), stderr.trim().is_empty()) {
+                            (false, true) => stdout,
+                            (true, false) => stderr,
+                            (false, false) => {
+                                format!("{}\n[stderr]\n{}", stdout.trim(), stderr.trim())
+                            }
+                            (true, true) => "(command completed with no output)".into(),
+                        };
+                        return ActionExecutionResult {
+                            success: status.success(),
+                            exit_code: status.code().unwrap_or(-1),
+                            output: truncate(&combined, 5000),
+                        };
+                    }
+                    Ok(None) => {
+                        if start.elapsed() > timeout {
+                            let _ = c.kill();
+                            return ActionExecutionResult {
+                                success: false,
+                                exit_code: -1,
+                                output: format!(
+                                    "Command timed out after {} seconds and was stopped.",
+                                    timeout_secs
+                                ),
+                            };
+                        }
+                        std::thread::sleep(Duration::from_millis(40));
+                    }
+                    Err(e) => {
+                        return ActionExecutionResult {
+                            success: false,
+                            exit_code: -1,
+                            output: format!("Error waiting for command: {}", e),
+                        };
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn execute_approved_action(action: &ProposedAction) -> ActionExecutionResult {
+    execute_shell_command(&action.command, action.needs_admin, 30)
+}
+
 pub fn sample_health_pulse() -> HealthPulse {
     let mut sys = System::new();
     sys.refresh_memory();
     sys.refresh_cpu_usage();
-    std::thread::sleep(Duration::from_millis(120));
+    std::thread::sleep(Duration::from_millis(100));
     sys.refresh_cpu_usage();
-    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
 
     let cpu_pct = sys.global_cpu_usage();
     let ram_total = sys.total_memory() as f64;
@@ -69,37 +254,24 @@ pub fn sample_health_pulse() -> HealthPulse {
         0.0
     };
 
-    let top_ram_process = sys
-        .processes()
-        .values()
-        .max_by_key(|p| p.memory())
-        .map(|p| {
-            format!(
-                "{} ({:.1} GB)",
-                p.name().to_string_lossy(),
-                (p.memory() as f64) / (1024.0 * 1024.0 * 1024.0)
-            )
-        })
-        .unwrap_or_else(|| "none".into());
-
     let recent_error_count = quick_recent_crash_count();
 
     let (status, summary) = if recent_error_count > 0 {
         (
             "alert".to_string(),
             format!(
-                "{} crash/critical event{} in the last 15m",
+                "{} critical error{} in the last 15m",
                 recent_error_count,
                 if recent_error_count == 1 { "" } else { "s" }
             ),
         )
-    } else if ram_pct > 85.0 || cpu_pct > 85.0 {
+    } else if ram_pct > 88.0 {
         (
             "warn".to_string(),
-            format!("High load: CPU {:.0}% · RAM {:.0}%", cpu_pct, ram_pct),
+            format!("Memory pressure ({:.0}% RAM used)", ram_pct),
         )
     } else {
-        ("healthy".to_string(), "Everything looks healthy".to_string())
+        ("healthy".to_string(), "System looks healthy".to_string())
     };
 
     HealthPulse {
@@ -107,7 +279,7 @@ pub fn sample_health_pulse() -> HealthPulse {
         ram_used_gb,
         ram_total_gb,
         ram_pct,
-        top_ram_process,
+        top_ram_process: String::new(),
         recent_error_count,
         status,
         summary,
@@ -148,7 +320,7 @@ fn quick_recent_crash_count() -> usize {
 
 pub fn get_system_health() -> String {
     let mut sys = System::new_all();
-    std::thread::sleep(Duration::from_millis(180));
+    std::thread::sleep(Duration::from_millis(160));
     sys.refresh_cpu_usage();
     sys.refresh_memory();
     sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
@@ -161,28 +333,24 @@ pub fn get_system_health() -> String {
     } else {
         0.0
     };
-    let swap_total_gb = (sys.total_swap() as f64) / (1024.0 * 1024.0 * 1024.0);
-    let swap_used_gb = (sys.used_swap() as f64) / (1024.0 * 1024.0 * 1024.0);
     let uptime_secs = System::uptime();
-    let uptime_hours = uptime_secs / 3600;
-    let uptime_mins = (uptime_secs % 3600) / 60;
 
     let mut procs: Vec<_> = sys.processes().values().collect();
     procs.sort_by(|a, b| b.memory().cmp(&a.memory()));
 
     let mut out = format!(
-        "=== SYSTEM HEALTH ===\n\
-         Uptime: {}h {}m\n\
-         CPU Usage: {:.1}%\n\
-         RAM: {:.2} GB / {:.2} GB ({:.1}%)\n\
-         Swap: {:.2} GB / {:.2} GB\n\n\
-         Top 8 Processes by RAM:\n",
-        uptime_hours, uptime_mins, cpu_pct, ram_used_gb, ram_total_gb, ram_pct, swap_used_gb, swap_total_gb
+        "Uptime: {}h {}m | CPU: {:.1}% | RAM: {:.2}/{:.2} GB ({:.1}%)\nTop RAM processes:\n",
+        uptime_secs / 3600,
+        (uptime_secs % 3600) / 60,
+        cpu_pct,
+        ram_used_gb,
+        ram_total_gb,
+        ram_pct
     );
-    for p in procs.iter().take(8) {
+    for p in procs.iter().take(6) {
         let mem_mb = (p.memory() as f64) / (1024.0 * 1024.0);
         out.push_str(&format!(
-            "  PID {:<7} {:<24} RAM: {:>7.1} MB | CPU: {:>5.1}%\n",
+            "  PID {:<7} {:<24} RAM {:>7.1} MB | CPU {:>5.1}%\n",
             p.pid(),
             truncate(&p.name().to_string_lossy(), 24),
             mem_mb,
@@ -190,33 +358,21 @@ pub fn get_system_health() -> String {
         ));
     }
 
-    procs.sort_by(|a, b| {
-        b.cpu_usage()
-            .partial_cmp(&a.cpu_usage())
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    out.push_str("\nTop 5 Processes by CPU:\n");
-    for p in procs.iter().take(5) {
-        let mem_mb = (p.memory() as f64) / (1024.0 * 1024.0);
-        out.push_str(&format!(
-            "  PID {:<7} {:<24} CPU: {:>5.1}% | RAM: {:>7.1} MB\n",
-            p.pid(),
-            truncate(&p.name().to_string_lossy(), 24),
-            p.cpu_usage(),
-            mem_mb
-        ));
-    }
-
     let disks = Disks::new_with_refreshed_list();
     let mut seen = std::collections::HashSet::new();
-    out.push_str("\nDisk Space:\n");
+    out.push_str("\nDisks:\n");
     for d in &disks {
         let total = d.total_space();
-        if total < 1024 * 1024 * 1024 {
+        if total < 2 * 1024 * 1024 * 1024 {
             continue;
         }
         let mount = d.mount_point().to_string_lossy().to_string();
-        if mount.starts_with("/sysroot") || !seen.insert(mount.clone()) {
+        if mount.starts_with("/sysroot")
+            || mount.starts_with("/boot")
+            || mount == "/etc"
+            || mount == "/var"
+            || !seen.insert(mount.clone())
+        {
             continue;
         }
         let free = d.available_space();
@@ -224,130 +380,11 @@ pub fn get_system_health() -> String {
         let free_gb = (free as f64) / (1024.0 * 1024.0 * 1024.0);
         let used_pct = ((total - free) as f64 / total as f64) * 100.0;
         out.push_str(&format!(
-            "  {:<20} {:.1} GB free / {:.1} GB ({:.0}% used)\n",
+            "  {:<22} {:.1} GB free / {:.1} GB ({:.0}% used)\n",
             mount, free_gb, total_gb, used_pct
         ));
     }
     out
-}
-
-pub fn get_recent_crashes(hours: u32) -> String {
-    let hours = hours.clamp(1, 72);
-    #[cfg(target_os = "linux")]
-    {
-        let since = format!("{} hours ago", hours);
-        let mut out = format!("=== RECENT CRASHES & ERRORS (last {}h) ===\n", hours);
-
-        // 1. OOM / Segfault / Kernel kills
-        let oom = run_cmd_capture(
-            "journalctl",
-            &[
-                "--since",
-                &since,
-                "-g",
-                "Out of memory|Killed process|segfault|oom-kill|traps:|general protection",
-                "--no-pager",
-                "-n",
-                "25",
-            ],
-        );
-        out.push_str("\n--- OOM Kills & Segfaults ---\n");
-        if oom.trim().is_empty() || oom.contains("-- No entries --") {
-            out.push_str("None detected.\n");
-        } else {
-            out.push_str(&truncate(&oom, 2500));
-            out.push('\n');
-        }
-
-        // 2. Coredumps
-        let dumps = run_cmd_capture("coredumpctl", &["list", "--no-pager", "-n", "10"]);
-        out.push_str("\n--- Recent App Coredumps ---\n");
-        if dumps.trim().is_empty() || dumps.contains("No coredumps found") {
-            out.push_str("None recorded.\n");
-        } else {
-            out.push_str(&truncate(&dumps, 2000));
-            out.push('\n');
-        }
-
-        // 3. Failed systemd services (system & user)
-        let failed_sys = run_cmd_capture(
-            "systemctl",
-            &["--failed", "--no-pager", "--plain", "--no-legend"],
-        );
-        let failed_usr = run_cmd_capture(
-            "systemctl",
-            &["--user", "--failed", "--no-pager", "--plain", "--no-legend"],
-        );
-        out.push_str("\n--- Failed Services ---\n");
-        if failed_sys.trim().is_empty() && failed_usr.trim().is_empty() {
-            out.push_str("No failed system or user services.\n");
-        } else {
-            if !failed_sys.trim().is_empty() {
-                out.push_str("System:\n");
-                out.push_str(&truncate(&failed_sys, 1000));
-                out.push('\n');
-            }
-            if !failed_usr.trim().is_empty() {
-                out.push_str("User:\n");
-                out.push_str(&truncate(&failed_usr, 1000));
-                out.push('\n');
-            }
-        }
-
-        // 4. Recent journal errors (user + system)
-        let errs = run_cmd_capture(
-            "journalctl",
-            &[
-                "-p",
-                "err..emerg",
-                "--since",
-                &since,
-                "--no-pager",
-                "-n",
-                "40",
-            ],
-        );
-        out.push_str("\n--- Recent System/App Error Logs ---\n");
-        if errs.trim().is_empty() || errs.contains("-- No entries --") {
-            out.push_str("No error-level journal entries.\n");
-        } else {
-            out.push_str(&truncate(&errs, 4000));
-            out.push('\n');
-        }
-
-        out
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let script = format!(
-            "$since = (Get-Date).AddHours(-{}); \
-             Get-WinEvent -FilterHashtable @{{LogName='Application','System'; Level=1,2; StartTime=$since}} -MaxEvents 35 -ErrorAction SilentlyContinue | \
-             Format-Table TimeCreated, LogName, ProviderName, Message -Wrap -AutoSize | Out-String -Width 160",
-            hours
-        );
-        let res = run_cmd_capture("powershell", &["-NoProfile", "-Command", &script]);
-        if res.trim().is_empty() {
-            format!(
-                "=== RECENT CRASHES & ERRORS (last {}h) ===\nNo Application or System error events found.",
-                hours
-            )
-        } else {
-            format!(
-                "=== RECENT CRASHES & ERRORS (last {}h) ===\n{}",
-                hours,
-                truncate(&res, 5000)
-            )
-        }
-    }
-
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-    {
-        format!(
-            "=== RECENT CRASHES & ERRORS (last {}h) ===\nLog inspection not configured for this OS.",
-            hours
-        )
-    }
 }
 
 pub fn find_files(
@@ -488,7 +525,7 @@ pub fn find_files(
         .collect();
 
     let mut report = format!(
-        "=== FILE SEARCH (scanned {} files in {:.2}s under {}) ===\n",
+        "Scanned {} files in {:.2}s under {}:\n",
         scanned,
         started.elapsed().as_secs_f32(),
         root.display()
@@ -498,7 +535,7 @@ pub fn find_files(
     } else {
         for m in &top {
             report.push_str(&format!(
-                "- {} ({}, modified {})\n  Path: {}\n",
+                "- {} ({}, modified {})\n  {}\n",
                 m.name,
                 format_bytes(m.size_bytes),
                 m.modified,
@@ -526,11 +563,10 @@ pub fn check_disk_hogs() -> String {
             }
         }
     }
-    let extra = [
+    for (label, p) in [
         ("~/.local/share/Trash", home.join(".local/share/Trash")),
         ("~/.var/app (Flatpak data)", home.join(".var/app")),
-    ];
-    for (label, p) in extra {
+    ] {
         if p.exists() {
             dirs_to_check.push((label.to_string(), p));
         }
@@ -542,21 +578,16 @@ pub fn check_disk_hogs() -> String {
         if started.elapsed() > Duration::from_secs(5) {
             break;
         }
-        let sz = dir_size_bounded(&path, Duration::from_millis(650));
+        let sz = dir_size_bounded(&path, Duration::from_millis(600));
         if sz > 10 * 1024 * 1024 {
-            // > 10 MB
             sizes.push((label, sz));
         }
     }
     sizes.sort_by(|a, b| b.1.cmp(&a.1));
 
-    let mut out = String::from("=== LARGEST FOLDERS IN HOME ===\n");
-    if sizes.is_empty() {
-        out.push_str("No folders over 10 MB found.\n");
-    } else {
-        for (label, sz) in sizes.into_iter().take(15) {
-            out.push_str(&format!("  {:<30} {:>10}\n", label, format_bytes(sz)));
-        }
+    let mut out = String::from("Largest folders in home:\n");
+    for (label, sz) in sizes.into_iter().take(12) {
+        out.push_str(&format!("  {:<30} {:>10}\n", label, format_bytes(sz)));
     }
     out
 }
@@ -582,96 +613,6 @@ fn dir_size_bounded(root: &Path, budget: Duration) -> u64 {
         }
     }
     total
-}
-
-pub fn check_network_and_audio() -> String {
-    #[cfg(target_os = "linux")]
-    {
-        let mut out = String::from("=== NETWORK & AUDIO DIAGNOSTICS ===\n");
-
-        out.push_str("\n--- Network Interfaces ---\n");
-        let ip = run_cmd_capture("ip", &["-brief", "addr"]);
-        out.push_str(if ip.trim().is_empty() {
-            "Unavailable\n"
-        } else {
-            &ip
-        });
-
-        let nm = run_cmd_capture("nmcli", &["-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "dev"]);
-        if !nm.trim().is_empty() {
-            out.push_str("\n--- NetworkManager Devices ---\n");
-            out.push_str(&nm);
-        }
-
-        let ping = run_cmd_capture("ping", &["-c", "1", "-W", "2", "1.1.1.1"]);
-        out.push_str("\n--- Internet Reachability (1.1.1.1) ---\n");
-        if ping.contains("1 received") || ping.contains("1 packets received") {
-            out.push_str("Online (1.1.1.1 reachable)\n");
-        } else {
-            out.push_str("Ping failed or blocked.\n");
-        }
-
-        let dns = run_cmd_capture("getent", &["hosts", "anthropic.com"]);
-        out.push_str("--- DNS Resolution ---\n");
-        if dns.trim().is_empty() {
-            out.push_str("DNS lookup failed.\n");
-        } else {
-            out.push_str("DNS OK\n");
-        }
-
-        let ts = run_cmd_capture("tailscale", &["status", "--peers=false"]);
-        if !ts.trim().is_empty() {
-            out.push_str("\n--- Tailscale ---\n");
-            out.push_str(&truncate(&ts, 500));
-            out.push('\n');
-        }
-
-        out.push_str("\n--- Audio (PipeWire / PulseAudio) ---\n");
-        let wp = run_cmd_capture("wpctl", &["status"]);
-        if !wp.trim().is_empty() {
-            out.push_str(&truncate(&wp, 2000));
-            out.push('\n');
-        } else {
-            let pa = run_cmd_capture("pactl", &["info"]);
-            out.push_str(if pa.trim().is_empty() {
-                "No wpctl/pactl audio status available.\n"
-            } else {
-                &pa
-            });
-        }
-
-        out
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let mut out = String::from("=== NETWORK & AUDIO DIAGNOSTICS ===\n");
-        let net = run_cmd_capture(
-            "powershell",
-            &[
-                "-NoProfile",
-                "-Command",
-                "Get-NetIPAddress -AddressFamily IPv4 | Where-Object {$_.InterfaceAlias -notlike '*Loopback*'} | Select-Object InterfaceAlias,IPAddress | Format-Table -AutoSize | Out-String",
-            ],
-        );
-        out.push_str(&net);
-        let audio = run_cmd_capture(
-            "powershell",
-            &[
-                "-NoProfile",
-                "-Command",
-                "Get-CimInstance Win32_SoundDevice | Select-Object Name,Status | Format-Table -AutoSize | Out-String",
-            ],
-        );
-        out.push_str("\n--- Audio Devices ---\n");
-        out.push_str(&audio);
-        out
-    }
-
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-    {
-        "Network & audio diagnostics not configured for this OS.".into()
-    }
 }
 
 pub fn read_clipboard_text() -> Result<String> {
@@ -740,110 +681,6 @@ pub fn open_path_in_file_manager(path: &str) -> Result<()> {
     }
 }
 
-/// Executes an explicitly user-approved action with a 30-second timeout.
-pub fn execute_approved_action(action: &ProposedAction) -> ActionExecutionResult {
-    #[cfg(target_os = "linux")]
-    let mut child = if action.needs_admin {
-        Command::new("pkexec")
-            .args(["sh", "-c", &action.command])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-    } else {
-        Command::new("sh")
-            .args(["-c", &action.command])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-    };
-
-    #[cfg(target_os = "windows")]
-    let mut child = Command::new("powershell")
-        .args(["-NoProfile", "-Command", &action.command])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
-
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-    let mut child = Command::new("sh")
-        .args(["-c", &action.command])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
-
-    match child {
-        Err(e) => ActionExecutionResult {
-            success: false,
-            exit_code: -1,
-            output: format!("Failed to start command: {}", e),
-        },
-        Ok(ref mut c) => {
-            let start = Instant::now();
-            let timeout = Duration::from_secs(30);
-            loop {
-                match c.try_wait() {
-                    Ok(Some(status)) => {
-                        let mut stdout = String::new();
-                        let mut stderr = String::new();
-                        if let Some(mut s) = c.stdout.take() {
-                            use std::io::Read;
-                            let _ = s.read_to_string(&mut stdout);
-                        }
-                        if let Some(mut s) = c.stderr.take() {
-                            use std::io::Read;
-                            let _ = s.read_to_string(&mut stderr);
-                        }
-                        let combined = match (stdout.trim().is_empty(), stderr.trim().is_empty()) {
-                            (false, true) => stdout,
-                            (true, false) => stderr,
-                            (false, false) => format!("{}\n[stderr]\n{}", stdout.trim(), stderr.trim()),
-                            (true, true) => "(command completed with no output)".into(),
-                        };
-                        return ActionExecutionResult {
-                            success: status.success(),
-                            exit_code: status.code().unwrap_or(-1),
-                            output: truncate(&combined, 4000),
-                        };
-                    }
-                    Ok(None) => {
-                        if start.elapsed() > timeout {
-                            let _ = c.kill();
-                            return ActionExecutionResult {
-                                success: false,
-                                exit_code: -1,
-                                output: "Command timed out after 30 seconds and was stopped.".into(),
-                            };
-                        }
-                        std::thread::sleep(Duration::from_millis(50));
-                    }
-                    Err(e) => {
-                        return ActionExecutionResult {
-                            success: false,
-                            exit_code: -1,
-                            output: format!("Error waiting for command: {}", e),
-                        };
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn run_cmd_capture(cmd: &str, args: &[&str]) -> String {
-    match Command::new(cmd).args(args).output() {
-        Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            if !stdout.trim().is_empty() {
-                stdout.into_owned()
-            } else {
-                stderr.into_owned()
-            }
-        }
-        Err(_) => String::new(),
-    }
-}
-
 pub fn format_bytes(bytes: u64) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = KB * 1024.0;
@@ -867,5 +704,24 @@ fn truncate(s: &str, max_chars: usize) -> String {
         let mut out: String = s.chars().take(max_chars).collect();
         out.push_str("…");
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allows_readonly_and_blocks_mutating_commands() {
+        assert!(validate_readonly_command("journalctl -p err --since '2 hours ago' -n 30").is_ok());
+        assert!(validate_readonly_command("lspci -k | grep -A 3 -i vga 2>/dev/null").is_ok());
+        assert!(validate_readonly_command("wpctl status && nmcli dev status").is_ok());
+        assert!(validate_readonly_command("flatpak list --app").is_ok());
+
+        assert!(validate_readonly_command("rm -rf /tmp/foo").is_err());
+        assert!(validate_readonly_command("sudo dnf install vim").is_err());
+        assert!(validate_readonly_command("echo hi > /tmp/file").is_err());
+        assert!(validate_readonly_command("systemctl --user restart wireplumber").is_err());
+        assert!(validate_readonly_command("flatpak uninstall org.app").is_err());
     }
 }
