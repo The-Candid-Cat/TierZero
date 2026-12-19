@@ -9,6 +9,7 @@ pub mod providers;
 pub mod redact;
 pub mod shell_history;
 pub mod tools;
+pub mod xray;
 
 pub use audit::{
     AuditStore, CommandLogEntry, ConversationSummary, NewCommandLog, StoredMessage, UndoPlan,
@@ -34,3 +35,4 @@ pub use tools::{
     run_readonly_terminal_command, validate_readonly_command, FileMatch, HealthPulse,
     ProposedAction,
 };
+pub use xray::{run_machine_xray, MachineXRay, XRayFinding};

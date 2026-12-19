@@ -1,15 +1,21 @@
 mod app;
 mod theme;
 
-use app::ItGaiApp;
+use app::{try_wake_existing_instance, ItGaiApp};
 use egui::{IconData, Vec2, ViewportBuilder, WindowLevel};
 use itgai_core::{AppConfig, MachineProfile};
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--toggle" || a == "--wake") {
+        if try_wake_existing_instance() {
+            return Ok(());
+        }
+    }
     if args.iter().any(|a| a == "--cli-check") {
         let profile = MachineProfile::collect();
         let pulse = itgai_core::tools::sample_health_pulse();
+        let xray = itgai_core::run_machine_xray();
         println!("=== IT gAI Machine Profile ===");
         println!("{}", profile.to_prompt_context());
         println!("=== Live Health Pulse ===");
@@ -25,6 +31,10 @@ fn main() -> eframe::Result<()> {
             pulse.disk_used_pct,
             pulse.gpu_summary
         );
+        println!("=== Instant Machine X-Ray ({}ms) ===", xray.scan_ms);
+        for f in &xray.findings {
+            println!("  - [{}] {} — {}", f.level, f.headline, f.detail);
+        }
         return Ok(());
     }
 

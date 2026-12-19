@@ -883,6 +883,8 @@ impl ClaudeEngine {
         {
             let cmd = if cfg!(target_os = "windows") {
                 "Get-WinEvent -FilterHashtable @{LogName='Application','System'; Level=1,2} -MaxEvents 20 -ErrorAction SilentlyContinue | Format-Table TimeCreated,ProviderName,Message -Wrap | Out-String"
+            } else if cfg!(target_os = "macos") {
+                "ls -lt ~/Library/Logs/DiagnosticReports 2>/dev/null | head -n 15; echo '--- FAULTS (1h) ---'; log show --last 1h --style compact --predicate 'messageType == fault' 2>/dev/null | tail -n 25"
             } else {
                 "journalctl -p err..emerg --since '4 hours ago' --no-pager -n 35; echo '--- FAILED SERVICES ---'; systemctl --failed --no-pager --plain --no-legend; systemctl --user --failed --no-pager --plain --no-legend"
             };
@@ -891,12 +893,44 @@ impl ClaudeEngine {
                 "Inspect recent crash logs & failed services",
                 "Checking OS error logs and failed services.",
             );
-            let lines = out.lines().filter(|l| !l.trim().is_empty()).count();
-            if lines == 0 {
-                "No crash logs or failed services in the last 4 hours.".into()
+            let non_empty: Vec<&str> = out
+                .lines()
+                .map(|l| l.trim())
+                .filter(|l| !l.is_empty() && !l.starts_with("---"))
+                .collect();
+            if non_empty.is_empty() {
+                "Good news — no critical crash logs or failed system services showed up recently.".into()
             } else {
-                format!("Found {} log lines from the last 4 hours. Open the drawer below to inspect, or add an AI model in Settings.", lines)
+                let sample = non_empty
+                    .iter()
+                    .take(3)
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                format!(
+                    "Found {} recent error log entries. Here are the latest highlights:\n\n```\n{}\n```\nAdd any AI model in Settings if you want a full root-cause explanation and 1-click fix.",
+                    non_empty.len(),
+                    sample
+                )
             }
+        } else if lower.contains("ram")
+            || lower.contains("memory")
+            || lower.contains("cpu")
+            || lower.contains("slow")
+            || lower.contains("bloated")
+            || lower.contains("stuck")
+        {
+            let report = tools::get_system_health();
+            traces.push(ToolTrace {
+                tool_name: "system_health".into(),
+                command: None,
+                summary: "Sampled live CPU, RAM & top processes".into(),
+                raw_output: report.clone(),
+            });
+            format!(
+                "Here is what is using your CPU and memory right now:\n\n```\n{}\n```\nAdd an AI model in Settings for tailored cleanup or service fixes.",
+                report.lines().take(12).collect::<Vec<_>>().join("\n")
+            )
         } else if lower.contains("audio")
             || lower.contains("sound")
             || lower.contains("mic")
@@ -905,11 +939,13 @@ impl ClaudeEngine {
             || lower.contains("network")
         {
             let cmd = if cfg!(target_os = "windows") {
-                "Get-CimInstance Win32_SoundDevice | Select-Object Name,Status | Out-String"
+                "Get-CimInstance Win32_SoundDevice | Select-Object Name,Status | Out-String; Get-NetAdapter | Select-Object Name,Status,LinkSpeed | Out-String"
+            } else if cfg!(target_os = "macos") {
+                "system_profiler SPAudioDataType 2>/dev/null | head -n 35; echo '--- NETWORK ---'; networksetup -listallhardwareports 2>/dev/null"
             } else {
                 "wpctl status 2>/dev/null; echo '--- NETWORK ---'; nmcli -t -f DEVICE,TYPE,STATE,CONNECTION dev 2>/dev/null"
             };
-            let _out = run_and_log_ro(
+            let out = run_and_log_ro(
                 cmd,
                 "Inspect audio & network stack",
                 "Checking audio devices and network connections.",
@@ -930,12 +966,39 @@ impl ClaudeEngine {
                     undo_hint: "Re-select your audio output in Sound settings if it switched.".into(),
                     depends_on_action_id: None,
                 });
+                "Checked your audio and network devices. If your mic or speakers are stuck, you can safely restart the sound service below (pauses audio for ~1 second).".into()
+            } else if cfg!(target_os = "macos")
+                && (lower.contains("audio") || lower.contains("mic") || lower.contains("sound"))
+            {
+                proposed_action = Some(ProposedAction {
+                    id: "local_restart_coreaudio".into(),
+                    title: "Restart macOS CoreAudio".into(),
+                    explanation: "Restarts the macOS audio daemon (`coreaudiod`) to fix muted mics or stuck speakers without rebooting.".into(),
+                    consequence_plain: "Audio pauses for ~1 second and comes right back.".into(),
+                    command: "killall coreaudiod".into(),
+                    reversibility: "reversible".into(),
+                    severity: "trivial".into(),
+                    needs_admin: true,
+                    undo_command: "killall coreaudiod".into(),
+                    undo_hint: "CoreAudio restarts automatically via launchd.".into(),
+                    depends_on_action_id: None,
+                });
+                "Checked macOS CoreAudio and network interfaces. You can restart CoreAudio below if sound or mic input is stuck.".into()
+            } else {
+                let preview = out.lines().take(8).collect::<Vec<_>>().join("\n");
+                format!(
+                    "Checked your audio and network status:\n\n```\n{}\n```",
+                    preview
+                )
             }
-            "Audio and network check complete. Open the drawer below for details.".into()
         } else if lower.contains("disk")
             || lower.contains("storage")
             || lower.contains("space")
             || lower.contains("full")
+            || lower.contains("cache")
+            || lower.contains("junk")
+            || lower.contains("reclaim")
+            || lower.contains("clean")
         {
             let out = tools::check_disk_hogs();
             let _ = audit.log_command(NewCommandLog {

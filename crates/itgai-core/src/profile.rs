@@ -15,7 +15,7 @@ pub struct DiskSummary {
     pub used_pct: f32,
 }
 
-pub const PROFILE_SCHEMA_VERSION: u32 = 2;
+pub const PROFILE_SCHEMA_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MachineProfile {
@@ -85,6 +85,8 @@ impl MachineProfile {
             .unwrap_or_else(|_| {
                 if cfg!(target_os = "windows") {
                     "Windows Shell".into()
+                } else if cfg!(target_os = "macos") {
+                    "macOS Aqua".into()
                 } else {
                     "Unknown".into()
                 }
@@ -93,6 +95,8 @@ impl MachineProfile {
         let display_server = std::env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| {
             if cfg!(target_os = "windows") {
                 "Win32/DWM".into()
+            } else if cfg!(target_os = "macos") {
+                "Quartz".into()
             } else if std::env::var("WAYLAND_DISPLAY").is_ok() {
                 "wayland".into()
             } else if std::env::var("DISPLAY").is_ok() {
@@ -186,7 +190,7 @@ impl MachineProfile {
 fn collect_disks() -> Vec<DiskSummary> {
     let disks = Disks::new_with_refreshed_list();
     let mut seen_mounts = std::collections::HashSet::new();
-    let mut seen_btrfs_sizes = std::collections::HashSet::new();
+    let mut seen_fs_sizes = std::collections::HashSet::new();
     let mut result = Vec::new();
     for d in &disks {
         let total = d.total_space();
@@ -197,14 +201,24 @@ fn collect_disks() -> Vec<DiskSummary> {
         if mount.starts_with("/sysroot")
             || mount.starts_with("/var/roothome")
             || mount.starts_with("/boot")
+            || mount.starts_with("/ostree")
+            || mount.starts_with("/System/Volumes")
+            || mount.starts_with("/private/var/vm")
             || mount == "/etc"
             || mount == "/var"
         {
             continue;
         }
+        // Skip file-level bind mounts (e.g. fuse.rclone single-file mounts!)
+        if Path::new(&mount).is_file() {
+            continue;
+        }
         let fs_type = d.file_system().to_string_lossy().to_string();
-        if fs_type == "btrfs" && !seen_btrfs_sizes.insert(total) {
-            continue; // avoid duplicate Bluefin/Silverblue btrfs subvolume entries
+        // Deduplicate shared subvolumes/network mounts (btrfs, apfs, fuse.rclone, etc.)
+        if (fs_type == "btrfs" || fs_type == "apfs" || fs_type.starts_with("fuse."))
+            && !seen_fs_sizes.insert((fs_type.clone(), total / (1024 * 1024 * 100)))
+        {
+            continue;
         }
         if !seen_mounts.insert(mount.clone()) {
             continue;
@@ -267,7 +281,16 @@ fn detect_os_details() -> (String, String, bool, String) {
         let version = System::os_version().unwrap_or_default();
         (name, version, false, String::new())
     }
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[cfg(target_os = "macos")]
+    {
+        let name = run_quick("sw_vers", &["-productName"]).unwrap_or_else(|| "macOS".into());
+        let version = run_quick("sw_vers", &["-productVersion"])
+            .or_else(System::os_version)
+            .unwrap_or_default();
+        let notes = "macOS has System Integrity Protection (SIP) and a read-only system volume. Use Homebrew (`brew`), `launchctl`, `log show`, `pmset`, and `networksetup` — never suggest Linux commands like `apt`, `dnf`, or `systemctl`.".to_string();
+        (name, version, false, notes)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
         let name = System::long_os_version().unwrap_or_else(|| std::env::consts::OS.into());
         let version = System::os_version().unwrap_or_default();
@@ -334,7 +357,25 @@ fn detect_gpus() -> Vec<String> {
         }
         Vec::new()
     }
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(out) = run_quick("system_profiler", &["SPDisplaysDataType"]) {
+            let gpus: Vec<String> = out
+                .lines()
+                .filter_map(|l| {
+                    let t = l.trim();
+                    t.strip_prefix("Chipset Model:")
+                        .map(|v| v.trim().to_string())
+                })
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !gpus.is_empty() {
+                return gpus;
+            }
+        }
+        Vec::new()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
         Vec::new()
     }
@@ -360,7 +401,11 @@ fn detect_audio_stack() -> String {
     {
         "Windows Audio (WASAPI)".into()
     }
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[cfg(target_os = "macos")]
+    {
+        "CoreAudio (macOS)".into()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
         "System Audio".into()
     }
@@ -389,7 +434,18 @@ fn detect_network_stack() -> String {
     {
         "Windows Networking".into()
     }
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[cfg(target_os = "macos")]
+    {
+        let mut parts = vec!["macOS Network"];
+        if command_exists("tailscale") {
+            parts.push("Tailscale");
+        }
+        if command_exists("wg") {
+            parts.push("WireGuard");
+        }
+        parts.join(" + ")
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
         "System Networking".into()
     }
@@ -398,6 +454,8 @@ fn detect_network_stack() -> String {
 fn detect_package_managers() -> Vec<String> {
     let candidates: &[&str] = if cfg!(target_os = "windows") {
         &["winget", "choco", "scoop", "python", "node", "git", "docker"]
+    } else if cfg!(target_os = "macos") {
+        &["brew", "mas", "port", "docker", "podman", "python3", "node", "git", "cargo"]
     } else {
         &[
             "flatpak",

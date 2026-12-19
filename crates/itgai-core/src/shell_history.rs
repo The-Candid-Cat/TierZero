@@ -35,7 +35,7 @@ pub fn load_shell_history(days: u32, max_entries: usize, redact: bool) -> ShellH
         Some(Utc::now() - chrono::Duration::days(days as i64))
     };
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let home = dirs_home();
 

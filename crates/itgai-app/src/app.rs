@@ -7,15 +7,33 @@ use itgai_core::memory::NewMemoryEntry;
 use itgai_core::{
     build_initial_context_snapshot, default_model_for_provider, detect_provider_from_key,
     discover_local_models, execute_approved_action, fetch_provider_models, load_shell_history,
-    open_path_in_file_manager, read_clipboard_text, redact_secrets, snapshot_files_in_command,
-    summarize_chat_for_memory, AgentResponse, AppConfig, AuditStore, ChatMessage, ChatRole,
-    ClaudeEngine, CommandLogEntry, ConversationSummary, CostTracker, HealthPulse,
-    LocalDiscoveryResult, MachineProfile, MemoryEntry, MemoryStore, ModelEntry, NewCommandLog,
-    PendingAction, ProviderKind, RoutingRole, ShellHistoryReport, UndoPlan, UndoRunReport,
+    open_path_in_file_manager, read_clipboard_text, redact_secrets, run_machine_xray,
+    snapshot_files_in_command, summarize_chat_for_memory, AgentResponse, AppConfig, AuditStore,
+    ChatMessage, ChatRole, ClaudeEngine, CommandLogEntry, ConversationSummary, CostTracker,
+    HealthPulse, LocalDiscoveryResult, MachineProfile, MachineXRay, MemoryEntry, MemoryStore,
+    ModelEntry, NewCommandLog, PendingAction, ProviderKind, RoutingRole, ShellHistoryReport,
+    UndoPlan, UndoRunReport,
 };
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
+
+const WAKE_ADDR: &str = "127.0.0.1:47921";
+
+/// Signals an already-running IT gAI instance to pop awake & focus its prompt bar.
+pub fn try_wake_existing_instance() -> bool {
+    if let Ok(mut stream) = TcpStream::connect_timeout(
+        &WAKE_ADDR.parse().unwrap(),
+        Duration::from_millis(120),
+    ) {
+        let _ = stream.write_all(b"WAKE\n");
+        let _ = stream.flush();
+        return true;
+    }
+    false
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
@@ -47,6 +65,9 @@ enum WorkerEvent {
     UndoDone(Result<UndoRunReport, String>),
     ProfileRefreshed(MachineProfile),
     PulseUpdate(HealthPulse),
+    XRayDone(MachineXRay),
+    WatcherAlert(String, String),
+    ExternalWake,
     LocalScanDone(LocalDiscoveryResult),
     RemoteModelsFetched(Vec<String>),
     EditModelsFetched(String, Vec<String>),
@@ -123,6 +144,9 @@ pub struct ItGaiApp {
     is_scanning_local: bool,
 
     pulse: HealthPulse,
+    xray: MachineXRay,
+    is_scanning_xray: bool,
+    watcher_alert: Option<(String, String)>,
     tx: Sender<WorkerEvent>,
     rx: Receiver<WorkerEvent>,
 }
@@ -144,15 +168,96 @@ impl ItGaiApp {
 
         let (tx, rx) = mpsc::channel::<WorkerEvent>();
 
+        // 1. Instant 1-Second Machine X-Ray on startup (surfaces real findings even on a "healthy" PC!)
+        let xray_tx = tx.clone();
+        let xray_ctx = cc.egui_ctx.clone();
+        thread::spawn(move || {
+            let report = run_machine_xray();
+            let _ = xray_tx.send(WorkerEvent::XRayDone(report));
+            xray_ctx.request_repaint();
+        });
+
+        // 2. Localhost single-instance wake listener (`itgai --toggle` / Global Superkey wake!)
+        let wake_tx = tx.clone();
+        let wake_ctx = cc.egui_ctx.clone();
+        thread::spawn(move || {
+            if let Ok(listener) = TcpListener::bind(WAKE_ADDR) {
+                for mut stream in listener.incoming().flatten() {
+                    let mut buf = [0u8; 16];
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                    if let Ok(n) = stream.read(&mut buf) {
+                        if n > 0 && wake_tx.send(WorkerEvent::ExternalWake).is_ok() {
+                            wake_ctx.request_repaint();
+                        }
+                    }
+                }
+            }
+        });
+
+        // 3. Quiet Passive Background Watcher (12s cadence, ~0% CPU, nudges only on real crashes/spikes!)
         let pulse_tx = tx.clone();
         let repaint_ctx = cc.egui_ctx.clone();
-        thread::spawn(move || loop {
-            let p = itgai_core::tools::sample_health_pulse();
-            if pulse_tx.send(WorkerEvent::PulseUpdate(p)).is_err() {
-                break;
+        thread::spawn(move || {
+            let mut prev_errors: Option<usize> = None;
+            let mut high_cpu_streak: u8 = 0;
+            let mut last_notify: Option<Instant> = None;
+            let mut disk_notified = false;
+
+            loop {
+                let p = itgai_core::tools::sample_health_pulse();
+                let mut alert: Option<(String, String)> = None;
+
+                if let Some(prev) = prev_errors {
+                    if p.recent_error_count > prev {
+                        let diff = p.recent_error_count - prev;
+                        alert = Some((
+                            format!(
+                                "{} new system error{} detected just now",
+                                diff,
+                                if diff == 1 { "" } else { "s" }
+                            ),
+                            "My PC just logged a new critical system error. Check the latest logs and tell me in plain English what happened and if I need to fix it.".into(),
+                        ));
+                    }
+                }
+                prev_errors = Some(p.recent_error_count);
+
+                if p.cpu_pct >= 90.0 {
+                    high_cpu_streak = high_cpu_streak.saturating_add(1);
+                } else {
+                    high_cpu_streak = 0;
+                }
+                if alert.is_none() && high_cpu_streak == 2 {
+                    alert = Some((
+                        format!("CPU stuck at {:.0}% right now", p.cpu_pct),
+                        "My CPU has been stuck above 90% for the last 25 seconds. Check what process is hogging CPU and whether it's stuck.".into(),
+                    ));
+                }
+
+                if alert.is_none() && p.disk_used_pct >= 92.0 && !disk_notified {
+                    disk_notified = true;
+                    alert = Some((
+                        format!("Main drive is {:.0}% full ({:.1} GB left)", p.disk_used_pct, p.disk_free_gb),
+                        "My main drive is over 92% full. Find what is taking up the most space and suggest safe junk to clean.".into(),
+                    ));
+                }
+
+                if pulse_tx.send(WorkerEvent::PulseUpdate(p)).is_err() {
+                    break;
+                }
+                if let Some((headline, prompt)) = alert {
+                    let can_notify = last_notify
+                        .map(|t| t.elapsed() >= Duration::from_secs(600))
+                        .unwrap_or(true);
+                    if can_notify {
+                        last_notify = Some(Instant::now());
+                        send_os_notification("IT gAI noticed an issue", &headline);
+                    }
+                    let _ = pulse_tx.send(WorkerEvent::WatcherAlert(headline, prompt));
+                }
+                repaint_ctx.request_repaint();
+                thread::sleep(Duration::from_secs(12));
             }
-            repaint_ctx.request_repaint();
-            thread::sleep(Duration::from_secs(12));
         });
 
         let initial_pulse = HealthPulse {
@@ -232,6 +337,9 @@ impl ItGaiApp {
             discovered_local_models: Vec::new(),
             is_scanning_local: false,
             pulse: initial_pulse,
+            xray: MachineXRay::default(),
+            is_scanning_xray: true,
+            watcher_alert: None,
             tx,
             rx,
         }
@@ -592,7 +700,7 @@ impl ItGaiApp {
         self.chat_archived_to_memory = false;
     }
 
-    fn poll_events(&mut self) {
+    fn poll_events(&mut self, ctx: &egui::Context) {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
                 WorkerEvent::ProgressStep(run_id, step) => {
@@ -605,6 +713,22 @@ impl ItGaiApp {
                 }
                 WorkerEvent::PulseUpdate(p) => {
                     self.pulse = p;
+                }
+                WorkerEvent::XRayDone(report) => {
+                    self.is_scanning_xray = false;
+                    self.xray = report;
+                }
+                WorkerEvent::WatcherAlert(headline, prompt) => {
+                    self.watcher_alert = Some((headline, prompt));
+                }
+                WorkerEvent::ExternalWake => {
+                    if self.mini_mode {
+                        self.toggle_mini_mode(ctx);
+                    }
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    self.tab = ActiveTab::Home;
+                    self.focus_command_bar = true;
                 }
                 WorkerEvent::ProfileRefreshed(p) => {
                     self.profile = p;
@@ -731,17 +855,26 @@ impl ItGaiApp {
     }
 
     fn render_mini_pill(&mut self, ctx: &egui::Context) {
+        let mut inspect_alert_prompt: Option<String> = None;
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(theme::BG_SURFACE)
+                    .fill(if self.watcher_alert.is_some() {
+                        Color32::from_rgb(42, 20, 24)
+                    } else {
+                        theme::BG_SURFACE
+                    })
                     .inner_margin(Margin::symmetric(12, 8)),
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
+                    let dot_col = if self.watcher_alert.is_some() {
+                        theme::RED
+                    } else {
+                        self.pulse_color()
+                    };
                     let (rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
-                    ui.painter()
-                        .circle_filled(rect.center(), 4.5, self.pulse_color());
+                    ui.painter().circle_filled(rect.center(), 4.5, dot_col);
 
                     ui.label(
                         RichText::new("IT gAI")
@@ -749,7 +882,9 @@ impl ItGaiApp {
                             .size(13.5)
                             .color(theme::TEXT_PRIMARY),
                     );
-                    let status_text = if self.pulse.recent_error_count > 0 {
+                    let status_text = if let Some((ref headline, _)) = self.watcher_alert {
+                        headline.chars().take(24).collect::<String>()
+                    } else if self.pulse.recent_error_count > 0 {
                         format!("{} alert", self.pulse.recent_error_count)
                     } else {
                         format!(
@@ -760,23 +895,43 @@ impl ItGaiApp {
                     ui.label(
                         RichText::new(status_text)
                             .size(11.5)
-                            .color(theme::TEXT_SECONDARY),
+                            .color(if self.watcher_alert.is_some() {
+                                theme::RED
+                            } else {
+                                theme::TEXT_SECONDARY
+                            }),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let btn_label = if self.watcher_alert.is_some() {
+                            "Inspect"
+                        } else {
+                            "Open"
+                        };
                         let btn = egui::Button::new(
-                            RichText::new("Open")
+                            RichText::new(btn_label)
                                 .color(Color32::WHITE)
                                 .strong()
                                 .size(12.0),
                         )
-                        .fill(theme::ACCENT)
+                        .fill(if self.watcher_alert.is_some() {
+                            theme::RED
+                        } else {
+                            theme::ACCENT
+                        })
                         .corner_radius(CornerRadius::same(7));
                         if ui.add(btn).clicked() {
+                            if let Some((_, prompt)) = self.watcher_alert.take() {
+                                inspect_alert_prompt = Some(prompt);
+                            }
                             self.toggle_mini_mode(ctx);
                         }
                     });
                 });
             });
+        if let Some(prompt) = inspect_alert_prompt {
+            self.archive_and_clear_chat(ctx);
+            self.send_user_message(ctx, prompt);
+        }
     }
 
     fn render_header(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
@@ -1105,7 +1260,174 @@ impl ItGaiApp {
                 ui.add_space(4.0);
                 self.render_command_bar(ctx, ui, true);
 
-                ui.add_space(14.0);
+                // Passive Watcher Live Alert Banner (only appears when something actually happens!)
+                if let Some((headline, alert_prompt)) = self.watcher_alert.clone() {
+                    ui.add_space(10.0);
+                    let card_w = (panel_w - 24.0).max(140.0);
+                    let mut dismiss = false;
+                    egui::Frame::new()
+                        .fill(theme::RED_SOFT)
+                        .stroke(Stroke::new(1.0_f32, theme::RED))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(12, 9))
+                        .show(ui, |ui| {
+                            ui.set_min_width(card_w);
+                            ui.set_max_width(card_w);
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.set_max_width((card_w - 118.0).max(100.0));
+                                    ui.label(
+                                        RichText::new("JUST HAPPENED")
+                                            .size(10.0)
+                                            .strong()
+                                            .color(theme::RED),
+                                    );
+                                    theme::wrap_label(
+                                        ui,
+                                        RichText::new(&headline)
+                                            .size(12.8)
+                                            .strong()
+                                            .color(theme::TEXT_PRIMARY),
+                                    );
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if theme::ghost_button(ui, "Dismiss").clicked() {
+                                            dismiss = true;
+                                        }
+                                        if theme::primary_button(ui, "Inspect").clicked() {
+                                            quick_prompt = Some(alert_prompt);
+                                            dismiss = true;
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                    if dismiss {
+                        self.watcher_alert = None;
+                    }
+                }
+
+                // Instant 1-Second Machine X-Ray Card (immediate value even on a "healthy" PC!)
+                ui.add_space(12.0);
+                let xray_inner_w = (panel_w - 28.0).max(140.0);
+                let mut rescan_xray = false;
+                theme::card_frame(theme::BG_SURFACE).show(ui, |ui| {
+                    ui.set_min_width(xray_inner_w);
+                    ui.set_max_width(xray_inner_w);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("MACHINE X-RAY")
+                                .size(10.5)
+                                .strong()
+                                .color(theme::TEAL),
+                        );
+                        if !self.is_scanning_xray && self.xray.scan_ms > 0 {
+                            ui.label(
+                                RichText::new(format!("{}ms", self.xray.scan_ms))
+                                    .size(10.5)
+                                    .color(theme::TEXT_MUTED),
+                            );
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if self.is_scanning_xray {
+                                ui.spinner();
+                            } else if theme::ghost_button(ui, "Rescan").clicked() {
+                                rescan_xray = true;
+                            }
+                        });
+                    });
+
+                    if self.is_scanning_xray && self.xray.findings.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("Scanning crashes, reclaimable cache, and top hogs…")
+                                .size(12.0)
+                                .color(theme::TEXT_MUTED),
+                        );
+                    } else if self.xray.findings.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("Spotless — no recent crashes, large caches, or memory hogs found.")
+                                .size(12.0)
+                                .color(theme::GREEN),
+                        );
+                    } else {
+                        for (idx, f) in self.xray.findings.iter().enumerate() {
+                            if idx > 0 {
+                                ui.add_space(4.0);
+                                ui.separator();
+                            }
+                            ui.add_space(5.0);
+                            let dot_col = match f.level.as_str() {
+                                "alert" => theme::RED,
+                                "warn" => theme::AMBER,
+                                _ => theme::ACCENT,
+                            };
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.set_max_width((xray_inner_w - 82.0).max(100.0));
+                                    ui.horizontal(|ui| {
+                                        let (dr, _) = ui.allocate_exact_size(
+                                            Vec2::splat(8.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().circle_filled(dr.center(), 3.5, dot_col);
+                                        ui.vertical(|ui| {
+                                            ui.set_max_width((xray_inner_w - 98.0).max(90.0));
+                                            theme::wrap_label(
+                                                ui,
+                                                RichText::new(&f.headline)
+                                                    .size(12.6)
+                                                    .strong()
+                                                    .color(theme::TEXT_PRIMARY),
+                                            );
+                                        });
+                                    });
+                                    theme::wrap_label(
+                                        ui,
+                                        RichText::new(&f.detail)
+                                            .size(11.3)
+                                            .color(theme::TEXT_MUTED),
+                                    );
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let btn = egui::Button::new(
+                                            RichText::new(&f.action_label)
+                                                .size(11.5)
+                                                .strong()
+                                                .color(theme::ACCENT),
+                                        )
+                                        .fill(Color32::TRANSPARENT)
+                                        .stroke(Stroke::NONE);
+                                        if ui
+                                            .add(btn)
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            quick_prompt = Some(f.prompt.clone());
+                                        }
+                                    },
+                                );
+                            });
+                        }
+                    }
+                });
+                if rescan_xray {
+                    self.is_scanning_xray = true;
+                    let tx = self.tx.clone();
+                    let rctx = ctx.clone();
+                    thread::spawn(move || {
+                        let report = run_machine_xray();
+                        let _ = tx.send(WorkerEvent::XRayDone(report));
+                        rctx.request_repaint();
+                    });
+                }
+
+                ui.add_space(12.0);
 
                 // 2x2 Actionable Live Bento Grid
                 let tile_w = ((panel_w - 10.0) / 2.0).max(120.0);
@@ -3571,6 +3893,38 @@ impl ItGaiApp {
                                 },
                             );
                         });
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width((inner_w - 110.0).max(120.0));
+                                theme::wrap_label(
+                                    ui,
+                                    RichText::new("Global Wake Hotkey (Super+Alt+I)")
+                                        .strong()
+                                        .size(13.0)
+                                        .color(theme::TEXT_PRIMARY),
+                                );
+                                theme::wrap_label(
+                                    ui,
+                                    RichText::new("Pop IT gAI open from anywhere on GNOME Wayland")
+                                        .size(11.5)
+                                        .color(theme::TEXT_MUTED),
+                                );
+                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if theme::ghost_button(ui, "Bind Key").clicked() {
+                                        match install_gnome_wake_hotkey() {
+                                            Ok(_) => self.set_toast("Bound Super+Alt+I"),
+                                            Err(e) => self.set_toast(e.to_string()),
+                                        }
+                                    }
+                                },
+                            );
+                        });
                     });
                 }
                 ui.add_space(12.0);
@@ -3580,7 +3934,7 @@ impl ItGaiApp {
 
 impl eframe::App for ItGaiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_events();
+        self.poll_events(ctx);
 
         // Keyboard-first shortcuts (Raycast velocity)
         if !self.mini_mode {
@@ -3938,6 +4292,76 @@ fn friendly_drive_name(mount: &str) -> String {
             }
         }
     }
+}
+
+/// Sends a quiet native desktop notification when the passive watcher catches a real crash/spike.
+fn send_os_notification(title: &str, body: &str) {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("notify-send")
+            .args(["-a", "IT gAI", "-u", "normal", title, body])
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let t = title.replace('"', "\\\"");
+        let b = body.replace('"', "\\\"");
+        let script = format!("display notification \"{}\" with title \"{}\"", b, t);
+        let _ = std::process::Command::new("osascript")
+            .args(["-e", &script])
+            .spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = (title, body);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn install_gnome_wake_hotkey() -> anyhow::Result<()> {
+    let exe = std::env::current_exe()?;
+    let cmd = format!("{} --toggle", exe.display());
+    let slot = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/itgai/";
+
+    let cur = std::process::Command::new("gsettings")
+        .args([
+            "get",
+            "org.gnome.settings-daemon.plugins.media-keys",
+            "custom-keybindings",
+        ])
+        .output()?;
+    let cur_str = String::from_utf8_lossy(&cur.stdout).trim().to_string();
+    let new_list = if cur_str.contains(slot) {
+        cur_str
+    } else if cur_str == "@as []" || cur_str == "[]" || cur_str.is_empty() {
+        format!("['{}']", slot)
+    } else if let Some(stripped) = cur_str.strip_suffix(']') {
+        format!("{}, '{}']", stripped, slot)
+    } else {
+        format!("['{}']", slot)
+    };
+
+    let schema = format!(
+        "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:{}",
+        slot
+    );
+    for args in [
+        vec![
+            "set",
+            "org.gnome.settings-daemon.plugins.media-keys",
+            "custom-keybindings",
+            &new_list,
+        ],
+        vec!["set", &schema, "name", "Wake IT gAI"],
+        vec!["set", &schema, "command", &cmd],
+        vec!["set", &schema, "binding", "<Super><Alt>i"],
+    ] {
+        let st = std::process::Command::new("gsettings").args(args).status()?;
+        if !st.success() {
+            anyhow::bail!("gsettings not available (bind `itgai --toggle` in your desktop shortcut settings)");
+        }
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]

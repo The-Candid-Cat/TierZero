@@ -107,6 +107,8 @@ fn load_native_fonts(ctx: &egui::Context) {
         "/usr/share/fonts/abattis-cantarell-fonts/Cantarell-Regular.otf",
         "/usr/share/fonts/google-noto/NotoSans-Regular.ttf",
         "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+        "/System/Library/Fonts/SFNS.ttf",
+        "/System/Library/Fonts/HelveticaNeue.ttc",
         "C:\\Windows\\Fonts\\segoeui.ttf",
     ];
     for path in sans_candidates {
@@ -125,6 +127,8 @@ fn load_native_fonts(ctx: &egui::Context) {
         "/usr/share/fonts/jetbrains-mono-fonts/JetBrainsMono-Regular.otf",
         "/usr/share/fonts/adwaita-mono-fonts/AdwaitaMono-Regular.ttf",
         "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
+        "/System/Library/Fonts/SFNSMono.ttf",
+        "/System/Library/Fonts/Menlo.ttc",
         "C:\\Windows\\Fonts\\consola.ttf",
     ];
     for path in mono_candidates {

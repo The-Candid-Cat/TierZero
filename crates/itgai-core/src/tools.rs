@@ -81,7 +81,7 @@ static DANGEROUS_TOKENS_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static MUTATING_SUBCMDS_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(?:systemctl\s+(?:--user\s+)?(?:start|stop|restart|reload|enable|disable|mask|unmask|daemon-reload|isolate)|(?:dnf|apt|apt-get|pacman|zypper|brew|flatpak|rpm-ostree|pip|pip3|npm|cargo|winget|choco|scoop)\s+(?:install|remove|uninstall|erase|upgrade|update|purge|autoremove|override|reset|rollback|rebase)|git\s+(?:commit|push|pull|reset|clean|checkout|switch|merge|rebase|rm|mv|stash\s+drop)|sed\s+-i|perl\s+-i|nmcli\s+(?:con|connection|dev|device|radio)\s+(?:up|down|add|delete|modify|disconnect|connect|wifi\s+connect|on|off)|wpctl\s+set-|pactl\s+set-|gsettings\s+set|dconf\s+write|fwupdmgr\s+update|ujust\s+)\b",
+        r"(?i)\b(?:systemctl\s+(?:--user\s+)?(?:start|stop|restart|reload|enable|disable|mask|unmask|daemon-reload|isolate)|(?:dnf|apt|apt-get|pacman|zypper|brew|flatpak|rpm-ostree|pip|pip3|npm|cargo|winget|choco|scoop|mas)\s+(?:install|remove|uninstall|erase|upgrade|update|purge|autoremove|override|reset|rollback|rebase|reinstall)|git\s+(?:commit|push|pull|reset|clean|checkout|switch|merge|rebase|rm|mv|stash\s+drop)|sed\s+-i|perl\s+-i|nmcli\s+(?:con|connection|dev|device|radio)\s+(?:up|down|add|delete|modify|disconnect|connect|wifi\s+connect|on|off)|wpctl\s+set-|pactl\s+set-|gsettings\s+set|dconf\s+write|fwupdmgr\s+update|ujust\s+|launchctl\s+(?:load|unload|bootout|bootstrap|kickstart|enable|disable|kill|remove)|defaults\s+(?:write|delete)|networksetup\s+-set|pmset\s+-(?:a|b|c|u)|diskutil\s+(?:erase|partition|apfs\s+delete|unmount|eject)|scutil\s+--set|osascript\s+)\b",
     )
     .unwrap()
 });
@@ -154,8 +154,24 @@ pub fn execute_shell_command(
     };
 
     #[cfg(target_os = "windows")]
-    let mut child = {
-        let _ = needs_admin;
+    let mut child = if needs_admin {
+        // Trigger real Windows UAC elevation via Start-Process -Verb RunAs and capture stdout/stderr via a temp log file.
+        let escaped = command.replace('\'', "''");
+        let ps_script = format!(
+            "$out = [System.IO.Path]::GetTempFileName(); \
+             $wrapped = \"& {{ {} }} *>&1 | Out-File -FilePath '$out' -Encoding utf8\"; \
+             $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($wrapped)); \
+             $p = Start-Process powershell -Verb RunAs -PassThru -Wait -ArgumentList @('-NoProfile','-EncodedCommand',$enc); \
+             if (Test-Path $out) {{ Get-Content $out -Raw; Remove-Item $out -Force }}; \
+             exit $p.ExitCode",
+            escaped
+        );
+        Command::new("powershell")
+            .args(["-NoProfile", "-Command", &ps_script])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+    } else {
         Command::new("powershell")
             .args(["-NoProfile", "-Command", command])
             .stdout(Stdio::piped())
@@ -163,7 +179,24 @@ pub fn execute_shell_command(
             .spawn()
     };
 
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[cfg(target_os = "macos")]
+    let mut child = if needs_admin {
+        let escaped = command.replace('\\', "\\\\").replace('"', "\\\"");
+        let script = format!("do shell script \"{}\" with administrator privileges", escaped);
+        Command::new("osascript")
+            .args(["-e", &script])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+    } else {
+        Command::new("sh")
+            .args(["-c", command])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+    };
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     let mut child = {
         let _ = needs_admin;
         Command::new("sh")
@@ -407,7 +440,52 @@ fn quick_recent_crash_count() -> usize {
         }
         0
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = Command::new("log")
+            .args([
+                "show",
+                "--last",
+                "15m",
+                "--style",
+                "compact",
+                "--predicate",
+                "messageType == fault",
+            ])
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                return text
+                    .lines()
+                    .skip(1)
+                    .filter(|l| !l.trim().is_empty())
+                    .take(20)
+                    .count();
+            }
+        }
+        0
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(out) = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "(Get-WinEvent -FilterHashtable @{LogName='Application','System'; Level=1,2; StartTime=(Get-Date).AddMinutes(-15)} -MaxEvents 20 -ErrorAction SilentlyContinue).Count",
+            ])
+            .output()
+        {
+            if out.status.success() {
+                return String::from_utf8_lossy(&out.stdout)
+                    .trim()
+                    .parse::<usize>()
+                    .unwrap_or(0);
+            }
+        }
+        0
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         0
     }
@@ -736,7 +814,16 @@ pub fn read_clipboard_text() -> Result<String> {
             .output()?;
         Ok(truncate(&String::from_utf8_lossy(&out.stdout), 4000))
     }
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[cfg(target_os = "macos")]
+    {
+        let out = Command::new("pbpaste").output()?;
+        let s = String::from_utf8_lossy(&out.stdout).to_string();
+        if s.trim().is_empty() {
+            anyhow::bail!("Clipboard is empty")
+        }
+        Ok(truncate(&s, 4000))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
         anyhow::bail!("Clipboard reading unavailable on this OS")
     }
@@ -769,7 +856,16 @@ pub fn open_path_in_file_manager(path: &str) -> Result<()> {
         }
         Ok(())
     }
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[cfg(target_os = "macos")]
+    {
+        if p.is_file() {
+            Command::new("open").args(["-R", path]).spawn()?;
+        } else {
+            Command::new("open").arg(target).spawn()?;
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
         let _ = target;
         Ok(())
