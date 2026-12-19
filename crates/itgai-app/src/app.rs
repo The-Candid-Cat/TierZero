@@ -753,18 +753,7 @@ impl ItGaiApp {
                     .color(theme::TEXT_PRIMARY),
             );
 
-            if self.is_thinking {
-                let stop_btn = egui::Button::new(
-                    RichText::new("Stop").size(11.0).strong().color(theme::RED),
-                )
-                .fill(theme::RED_SOFT)
-                .stroke(Stroke::new(1.0_f32, theme::RED))
-                .corner_radius(CornerRadius::same(6))
-                .min_size(Vec2::new(0.0, 22.0));
-                if ui.add(stop_btn).clicked() {
-                    self.stop_active_run();
-                }
-            } else if self.config.has_any_model() {
+            if self.config.has_any_model() {
                 if self.cost.estimated_usd > 0.0 {
                     theme::badge(ui, &self.cost.display_cents(), theme::ACCENT, theme::ACCENT_SOFT);
                 } else if let Some(primary) = self.config.resolve_model(RoutingRole::ReasoningAndFixes) {
@@ -827,8 +816,8 @@ impl ItGaiApp {
                 }
 
                 if !self.messages.is_empty() && self.tab == ActiveTab::Ask {
-                    if theme::header_pill(ui, "Home", false, theme::TEXT_PRIMARY, theme::BG_CARD)
-                        .on_hover_text("Back to Workbench (Ctrl+N)")
+                    if theme::header_pill(ui, "+ New", false, theme::TEXT_PRIMARY, theme::BG_CARD)
+                        .on_hover_text("New task (Ctrl+N)")
                         .clicked()
                     {
                         self.messages.clear();
@@ -1267,33 +1256,38 @@ impl ItGaiApp {
                         ui.add_space(if is_user { 14.0 } else { 8.0 });
 
                         if is_user {
-                            // Crisp Incident Issue Header with left accent rail
-                            egui::Frame::new()
+                            // Full-width crisp Issue Header with exact-height left accent stripe
+                            let inner_w = (panel_w - 28.0).max(120.0);
+                            let resp = egui::Frame::new()
                                 .fill(theme::BG_SURFACE)
                                 .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
                                 .corner_radius(CornerRadius::same(9))
                                 .inner_margin(Margin::symmetric(14, 10))
                                 .show(ui, |ui| {
-                                    ui.set_max_width((panel_w - 28.0).max(120.0));
-                                    let r = ui.max_rect();
-                                    ui.painter().line_segment(
-                                        [
-                                            egui::pos2(r.left() - 10.0, r.top() + 1.0),
-                                            egui::pos2(r.left() - 10.0, r.bottom() - 1.0),
-                                        ],
-                                        Stroke::new(3.0_f32, theme::ACCENT),
-                                    );
+                                    ui.set_min_width(inner_w);
+                                    ui.set_max_width(inner_w);
                                     render_formatted_text(ui, &msg.text, &mut copy_toast);
                                 });
+                            let r = resp.response.rect;
+                            ui.painter().line_segment(
+                                [
+                                    egui::pos2(r.left() + 2.0, r.top() + 7.0),
+                                    egui::pos2(r.left() + 2.0, r.bottom() - 7.0),
+                                ],
+                                Stroke::new(3.0_f32, theme::ACCENT),
+                            );
                         } else {
-                            // Timeline Steps FIRST (progressive disclosure before verdict)
+                            // Timeline Steps FIRST (full-width progressive disclosure)
                             if !msg.tool_traces.is_empty() {
+                                let inner_w = (panel_w - 20.0).max(120.0);
                                 egui::Frame::new()
                                     .fill(theme::BG_SURFACE)
-                                    .corner_radius(CornerRadius::same(8))
-                                    .inner_margin(Margin::symmetric(10, 7))
+                                    .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                                    .corner_radius(CornerRadius::same(9))
+                                    .inner_margin(Margin::symmetric(12, 8))
                                     .show(ui, |ui| {
-                                        ui.set_max_width((panel_w - 20.0).max(120.0));
+                                        ui.set_min_width(inner_w);
+                                        ui.set_max_width(inner_w);
                                         egui::CollapsingHeader::new(
                                             RichText::new(format!(
                                                 "●  {} terminal check{} completed",
@@ -1652,16 +1646,18 @@ impl ItGaiApp {
                         }
                     }
 
-                    // Live Step Timeline while actively running
+                    // Live Step Timeline while actively running (clean full-width card)
                     if self.is_thinking {
-                        ui.add_space(12.0);
+                        ui.add_space(10.0);
+                        let inner_w = (panel_w - 24.0).max(120.0);
                         egui::Frame::new()
                             .fill(theme::BG_SURFACE)
                             .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
                             .corner_radius(CornerRadius::same(10))
-                            .inner_margin(Margin::symmetric(12, 10))
+                            .inner_margin(Margin::symmetric(14, 10))
                             .show(ui, |ui| {
-                                ui.set_max_width((panel_w - 24.0).max(120.0));
+                                ui.set_min_width(inner_w);
+                                ui.set_max_width(inner_w);
                                 for done_step in &self.live_steps {
                                     ui.horizontal(|ui| {
                                         ui.label(
