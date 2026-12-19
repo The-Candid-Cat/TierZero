@@ -4,8 +4,7 @@ use crate::config::{AppConfig, ModelEntry, RoutingRole};
 use crate::memory::{MemoryStore, NewMemoryEntry};
 use crate::profile::MachineProfile;
 use crate::providers::{
-    call_provider, review_irreversible_action, summarize_fix_for_memory, translate_reply_mode,
-    ToolResultItem, TurnItem,
+    call_provider, review_irreversible_action, summarize_fix_for_memory, ToolResultItem, TurnItem,
 };
 use crate::redact::redact_secrets;
 use crate::shell_history::{load_shell_history, shell_history_prompt_context};
@@ -209,22 +208,50 @@ impl ClaudeEngine {
             .cloned()
             .ok_or_else(|| anyhow!("No AI model configured."))?;
 
+        let recent: Vec<&ChatMessage> = history.iter().rev().take(8).rev().collect();
+        let total_recent = recent.len();
         let mut turns: Vec<TurnItem> = Vec::new();
-        for msg in history.iter().rev().take(8).rev() {
-            if msg.text.trim().is_empty() {
+        for (i, msg) in recent.iter().enumerate() {
+            if msg.text.trim().is_empty() && msg.tool_traces.is_empty() {
                 continue;
             }
             match msg.role {
                 ChatRole::User => turns.push(TurnItem::UserText(msg.text.clone())),
-                ChatRole::Assistant => turns.push(TurnItem::Assistant {
-                    text: msg
+                ChatRole::Assistant => {
+                    let mut assistant_text = msg
                         .tech_text
                         .clone()
-                        .unwrap_or_else(|| msg.text.clone()),
-                    reasoning: None,
-                    tool_calls: Vec::new(),
-                    raw_anthropic_content: None,
-                }),
+                        .unwrap_or_else(|| msg.text.clone());
+
+                    // Preserve terminal check outputs from the last 3 messages so follow-up questions
+                    // answer INSTANTLY from what we already ran instead of re-running slow commands!
+                    let is_recent_turn = total_recent.saturating_sub(i) <= 4;
+                    if is_recent_turn && !msg.tool_traces.is_empty() {
+                        let mut digest = String::from("\n\n[Prior terminal outputs already collected in this turn]:");
+                        let mut budget: usize = 2800;
+                        for tr in &msg.tool_traces {
+                            if budget == 0 {
+                                break;
+                            }
+                            let cmd_label = tr
+                                .command
+                                .as_deref()
+                                .unwrap_or(tr.tool_name.as_str());
+                            let cap = budget.min(1100);
+                            let out_snip: String = tr.raw_output.trim().chars().take(cap).collect();
+                            budget = budget.saturating_sub(out_snip.len());
+                            digest.push_str(&format!("\n$ {}\n{}", cmd_label, out_snip));
+                        }
+                        assistant_text.push_str(&digest);
+                    }
+
+                    turns.push(TurnItem::Assistant {
+                        text: assistant_text,
+                        reasoning: None,
+                        tool_calls: Vec::new(),
+                        raw_anthropic_content: None,
+                    });
+                }
             }
         }
 
@@ -244,6 +271,7 @@ impl ClaudeEngine {
             }
         }
 
+        let use_thinking = config.extended_thinking && role == RoutingRole::ReasoningAndFixes;
         let mut last_err = String::new();
         for model in candidates {
             on_progress(format!("Thinking ({})…", model.name));
@@ -253,6 +281,7 @@ impl ClaudeEngine {
                 turns.clone(),
                 session_context,
                 config,
+                use_thinking,
                 profile,
                 memory,
                 audit,
@@ -376,6 +405,7 @@ impl ClaudeEngine {
             turns,
             session_context,
             config,
+            config.extended_thinking,
             profile,
             memory,
             audit,
@@ -402,6 +432,7 @@ impl ClaudeEngine {
         mut turns: Vec<TurnItem>,
         session_context: &str,
         config: &AppConfig,
+        use_thinking: bool,
         profile: &MachineProfile,
         memory: &MemoryStore,
         audit: &AuditStore,
@@ -425,7 +456,7 @@ impl ClaudeEngine {
                 session_context,
                 &turns,
                 true,
-                config.extended_thinking,
+                use_thinking,
             )?;
 
             cost.input_tokens += reply.input_tokens;
@@ -444,19 +475,14 @@ impl ClaudeEngine {
             });
 
             if reply.tool_calls.is_empty() {
-                let (plain, tech) =
-                    self.resolve_dual_reply(&reply.text, model, config, on_progress);
-                let active_text = if config.technical_mode {
-                    tech.clone()
-                } else {
-                    plain.clone()
-                };
+                let (plain_opt, tech_opt, active_text) =
+                    split_dual_fast(&reply.text, config.technical_mode);
                 return Ok(AgentResponse {
                     message: ChatMessage {
                         role: ChatRole::Assistant,
                         text: active_text,
-                        plain_text: Some(plain),
-                        tech_text: Some(tech),
+                        plain_text: plain_opt,
+                        tech_text: tech_opt,
                         reasoning: if reasoning_parts.is_empty() {
                             None
                         } else {
@@ -594,7 +620,7 @@ impl ClaudeEngine {
                     continue;
                 }
 
-                let (plain_text, tech_text) = if reply.text.trim().is_empty() {
+                let (plain_opt, tech_opt, active_text) = if reply.text.trim().is_empty() {
                     let plain = if is_irreversible {
                         format!(
                             "I found a fix ({}), but it can't be undone — please review and approve it below.",
@@ -607,22 +633,22 @@ impl ClaudeEngine {
                         "Proposed {} action (`{}`): `{}`",
                         action.reversibility, action.title, action.command
                     );
-                    (plain, tech)
+                    let active = if config.technical_mode {
+                        tech.clone()
+                    } else {
+                        plain.clone()
+                    };
+                    (Some(plain), Some(tech), active)
                 } else {
-                    self.resolve_dual_reply(&reply.text, model, config, on_progress)
-                };
-                let active_text = if config.technical_mode {
-                    tech_text.clone()
-                } else {
-                    plain_text.clone()
+                    split_dual_fast(&reply.text, config.technical_mode)
                 };
 
                 return Ok(AgentResponse {
                     message: ChatMessage {
                         role: ChatRole::Assistant,
                         text: active_text,
-                        plain_text: Some(plain_text),
-                        tech_text: Some(tech_text),
+                        plain_text: plain_opt,
+                        tech_text: tech_opt,
                         reasoning: if reasoning_parts.is_empty() {
                             None
                         } else {
@@ -732,59 +758,6 @@ impl ClaudeEngine {
             logs_updated,
             cost_delta: cost,
         })
-    }
-
-    /// Ensures every assistant reply has BOTH a Plain English and Technical version ready
-    /// so toggling Plain ↔ Tech translates all previous answers instantaneously.
-    fn resolve_dual_reply(
-        &self,
-        raw: &str,
-        primary_model: &ModelEntry,
-        config: &AppConfig,
-        on_progress: &dyn Fn(String),
-    ) -> (String, String) {
-        let (parsed_plain, parsed_tech) = parse_dual_response(raw);
-        match (parsed_plain, parsed_tech) {
-            (Some(p), Some(t)) => (p, t),
-            (Some(p), None) => {
-                let translator = config
-                    .resolve_model(RoutingRole::Summary)
-                    .unwrap_or(primary_model);
-                on_progress("Preparing technical view…".into());
-                let t = translate_reply_mode(&self.client, translator, &p, true)
-                    .unwrap_or_else(|| p.clone());
-                (p, t)
-            }
-            (None, Some(t)) => {
-                let translator = config
-                    .resolve_model(RoutingRole::Summary)
-                    .unwrap_or(primary_model);
-                on_progress("Preparing plain-English view…".into());
-                let p = translate_reply_mode(&self.client, translator, &t, false)
-                    .unwrap_or_else(|| t.clone());
-                (p, t)
-            }
-            (None, None) => {
-                let cleaned = raw.trim().to_string();
-                if cleaned.is_empty() {
-                    return (String::new(), String::new());
-                }
-                let translator = config
-                    .resolve_model(RoutingRole::Summary)
-                    .unwrap_or(primary_model);
-                if config.technical_mode {
-                    on_progress("Preparing plain-English view…".into());
-                    let p = translate_reply_mode(&self.client, translator, &cleaned, false)
-                        .unwrap_or_else(|| cleaned.clone());
-                    (p, cleaned)
-                } else {
-                    on_progress("Preparing technical view…".into());
-                    let t = translate_reply_mode(&self.client, translator, &cleaned, true)
-                        .unwrap_or_else(|| cleaned.clone());
-                    (cleaned, t)
-                }
-            }
-        }
     }
 
     fn run_local_mode(
@@ -1314,6 +1287,33 @@ fn execute_auto_tool(
     }
 }
 
+/// Non-blocking dual split: parses `<plain>` / `<tech>` immediately (0 extra latency).
+/// If a model omitted one side, returns `None` for that side so the UI can display immediately
+/// and fill the missing translation asynchronously in the background.
+fn split_dual_fast(raw: &str, technical_mode: bool) -> (Option<String>, Option<String>, String) {
+    let (p, t) = parse_dual_response(raw);
+    match (p, t) {
+        (Some(plain), Some(tech)) => {
+            let active = if technical_mode {
+                tech.clone()
+            } else {
+                plain.clone()
+            };
+            (Some(plain), Some(tech), active)
+        }
+        (Some(plain), None) => (Some(plain.clone()), None, plain),
+        (None, Some(tech)) => (None, Some(tech.clone()), tech),
+        (None, None) => {
+            let cleaned = raw.trim().to_string();
+            if technical_mode {
+                (None, Some(cleaned.clone()), cleaned)
+            } else {
+                (Some(cleaned.clone()), None, cleaned)
+            }
+        }
+    }
+}
+
 fn parse_dual_response(raw: &str) -> (Option<String>, Option<String>) {
     let extract = |open_tag: &str, close_tag: &str| -> Option<String> {
         let lower = raw.to_lowercase();
@@ -1333,7 +1333,7 @@ fn parse_dual_response(raw: &str) -> (Option<String>, Option<String>) {
 }
 
 fn build_static_system_prompt(_config: &AppConfig) -> String {
-    "You are IT gAI, a sharp desktop IT technician living directly on the user's computer.\n\
+    "You are IT gAI, a fast, sharp desktop IT technician living directly on the user's computer.\n\
      DUAL-MODE OUTPUT (REQUIRED ON EVERY FINAL REPLY):\n\
      Always include BOTH a Plain English version AND a Technical version in your final reply using exact XML tags so the user can switch instantly:\n\
      <plain>\n\
@@ -1344,8 +1344,9 @@ fn build_static_system_prompt(_config: &AppConfig) -> String {
      </tech>\n\
      Put nothing outside <plain>...</plain> and <tech>...</tech> in your final reply.\n\n\
      CORE WORKFLOW:\n\
+     0. BE FAST — DO NOT RE-RUN WHAT YOU ALREADY KNOW: Before running any terminal command, check the Machine Profile, prior conversation turns, and `[Prior terminal outputs already collected in this turn]`. If the user's follow-up question can already be answered from what you just checked (e.g. disk paths, folders, drive mounts, errors already shown), answer IMMEDIATELY with ZERO tool calls!\n\
      1. USE YOUR SESSION CONTEXT: The user's Machine Profile (including immutable OS rules like Bluefin/Silverblue!), live health, Machine Memory, recent Command Log, and terminal history were captured at the start of this chat. Only call `refresh_live_context` if the user switches to a brand-new topic or you need fresher live metrics.\n\
-     2. INVESTIGATE DIRECTLY IN THE TERMINAL: Use `run_terminal_readonly` to run ANY strictly read-only command directly (`journalctl`, `dmesg`, `lspci -k`, `wpctl`, `nmcli`, `gsettings get`, `flatpak list`, `cat` configs, PowerShell `Get-*`, etc.) and read the output immediately. Always give a clear 1-line `reason`.\n\
+     2. INVESTIGATE DIRECTLY IN THE TERMINAL: Only when new information is actually needed, use `run_terminal_readonly` (combine related quick checks into 1 command using `&&` or `;` instead of 4 separate round-trips!). Always give a clear 1-line `reason`.\n\
      3. REASON BEFORE CONCLUDING: Verify causes with read-only checks before suggesting fixes.\n\
      4. FORMATTING COMMANDS: Wrap inline terminal commands in backticks (`` `cmd` ``), and put any command the user might want to copy into its own fenced code block (```bash ... ```).\n\
      5. PROPOSING CHANGES (`propose_action`):\n\

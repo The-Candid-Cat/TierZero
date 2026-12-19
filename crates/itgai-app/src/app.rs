@@ -8,11 +8,11 @@ use itgai_core::{
     build_initial_context_snapshot, default_model_for_provider, detect_provider_from_key,
     discover_local_models, execute_approved_action, fetch_provider_models, load_shell_history,
     open_path_in_file_manager, read_clipboard_text, redact_secrets, run_machine_xray,
-    snapshot_files_in_command, summarize_chat_for_memory, AgentResponse, AppConfig, AuditStore,
-    ChatMessage, ChatRole, ClaudeEngine, CommandLogEntry, ConversationSummary, CostTracker,
-    HealthPulse, LocalDiscoveryResult, MachineProfile, MachineXRay, MemoryEntry, MemoryStore,
-    ModelEntry, NewCommandLog, PendingAction, ProviderKind, RoutingRole, ShellHistoryReport,
-    UndoPlan, UndoRunReport,
+    snapshot_files_in_command, summarize_chat_for_memory, translate_reply_mode_async_helper,
+    AgentResponse, AppConfig, AuditStore, ChatMessage, ChatRole, ClaudeEngine, CommandLogEntry,
+    ConversationSummary, CostTracker, HealthPulse, LocalDiscoveryResult, MachineProfile,
+    MachineXRay, MemoryEntry, MemoryStore, ModelEntry, NewCommandLog, PendingAction, ProviderKind,
+    RoutingRole, ShellHistoryReport, UndoPlan, UndoRunReport,
 };
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -61,6 +61,7 @@ enum AddModelTab {
 enum WorkerEvent {
     ProgressStep(u64, String),
     AgentDone(u64, Result<AgentResponse, String>),
+    TranslationReady(Option<i64>, usize, bool, String),
     MemoryArchived(Option<String>),
     UndoDone(Result<UndoRunReport, String>),
     ProfileRefreshed(MachineProfile),
@@ -700,6 +701,54 @@ impl ItGaiApp {
         self.chat_archived_to_memory = false;
     }
 
+    /// Continues a previously saved chat (loading both its messages AND all terminal outputs
+    /// already executed during that session so follow-ups are instant).
+    fn continue_saved_conversation(&mut self, ctx: &egui::Context, session_id: i64) {
+        if self.current_session_id == Some(session_id) && !self.messages.is_empty() {
+            self.tab = ActiveTab::Chat;
+            self.focus_command_bar = true;
+            return;
+        }
+        self.archive_and_clear_chat(ctx);
+        if let Ok(stored) = self.audit_store.load_conversation_messages(session_id) {
+            self.current_session_id = Some(session_id);
+            let mut snap = build_initial_context_snapshot(
+                &self.profile,
+                &self.pulse,
+                &self.memory_store,
+                &self.audit_store,
+                &self.config,
+            );
+            snap.push_str(&self.audit_store.session_commands_prompt_context(session_id, 12));
+            self.session_context = Some(snap);
+            self.pending_action = None;
+            self.messages = stored
+                .into_iter()
+                .map(|m| ChatMessage {
+                    role: if m.role == "user" {
+                        ChatRole::User
+                    } else {
+                        ChatRole::Assistant
+                    },
+                    text: m.text.clone(),
+                    plain_text: None,
+                    tech_text: None,
+                    reasoning: m.reasoning,
+                    model_used: m.model_used,
+                    tool_traces: Vec::new(),
+                    file_matches: Vec::new(),
+                    proposed_action: None,
+                    action_status: None,
+                    logged_action_id: None,
+                    redactions_count: 0,
+                })
+                .collect();
+            self.tab = ActiveTab::Chat;
+            self.focus_command_bar = true;
+            self.scroll_to_new_question = true;
+        }
+    }
+
     fn poll_events(&mut self, ctx: &egui::Context) {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
@@ -758,6 +807,17 @@ impl ItGaiApp {
                         self.editing_model_choices = models;
                     }
                 }
+                WorkerEvent::TranslationReady(session_id, msg_idx, is_tech, translated) => {
+                    if self.current_session_id == session_id {
+                        if let Some(m) = self.messages.get_mut(msg_idx) {
+                            if is_tech {
+                                m.tech_text = Some(translated);
+                            } else {
+                                m.plain_text = Some(translated);
+                            }
+                        }
+                    }
+                }
                 WorkerEvent::MemoryArchived(saved_title) => {
                     self.reload_memories();
                     self.session_context = None;
@@ -812,7 +872,41 @@ impl ItGaiApp {
                             if agent_resp.logs_updated {
                                 self.reload_logs();
                             }
+                            let msg_idx = self.messages.len();
+                            let needs_tech = agent_resp.message.tech_text.is_none()
+                                && !agent_resp.message.text.trim().is_empty();
+                            let needs_plain = agent_resp.message.plain_text.is_none()
+                                && !agent_resp.message.text.trim().is_empty();
+                            let source_for_bg = agent_resp.message.text.clone();
                             self.messages.push(agent_resp.message);
+
+                            // If a model omitted `<plain>` or `<tech>`, translate the missing view
+                            // silently in the background so the user sees the answer with ZERO delay!
+                            if needs_tech || needs_plain {
+                                if let Some(translator) = self
+                                    .config
+                                    .resolve_model(RoutingRole::Summary)
+                                    .or_else(|| self.config.resolve_model(RoutingRole::ReadOnly))
+                                    .cloned()
+                                {
+                                    let to_tech = needs_tech;
+                                    let sid = self.current_session_id;
+                                    let tx = self.tx.clone();
+                                    let rctx = ctx.clone();
+                                    thread::spawn(move || {
+                                        if let Some(tr) = translate_reply_mode_async_helper(
+                                            &translator,
+                                            &source_for_bg,
+                                            to_tech,
+                                        ) {
+                                            let _ = tx.send(WorkerEvent::TranslationReady(
+                                                sid, msg_idx, to_tech, tr,
+                                            ));
+                                            rctx.request_repaint();
+                                        }
+                                    });
+                                }
+                            }
                         }
                         Err(err) => {
                             let err_text = format!("Model error:\n\n```\n{}\n```", err);
@@ -1619,6 +1713,7 @@ impl ItGaiApp {
         let mut approve_clicked = false;
         let mut cancel_clicked = false;
         let mut copy_toast: Option<String> = None;
+        let mut continue_conv_id: Option<i64> = None;
         // Reserve 10px for vertical scrollbar so nothing inside ever clips on the right!
         let panel_w = (ui.available_width() - 10.0).max(200.0);
         let tech_mode = self.config.technical_mode;
@@ -1628,31 +1723,102 @@ impl ItGaiApp {
             .rposition(|m| m.role == ChatRole::User);
 
         if self.messages.is_empty() && !self.is_thinking {
-            ui.add_space(36.0);
-            ui.vertical_centered(|ui| {
-                ui.label(
-                    RichText::new("Ready to help")
-                        .size(16.0)
-                        .strong()
-                        .color(theme::TEXT_PRIMARY),
-                );
-                ui.add_space(6.0);
-                let mem_note = if self.memories.is_empty() {
-                    "Your PC specs are already loaded. Ask anything below.".to_string()
-                } else {
-                    format!(
-                        "Your PC specs and {} saved Memory note{} are already loaded.",
-                        self.memories.len(),
-                        if self.memories.len() == 1 { "" } else { "s" }
-                    )
-                };
-                theme::wrap_label(
-                    ui,
-                    RichText::new(mem_note)
-                        .size(12.5)
-                        .color(theme::TEXT_MUTED),
-                );
-            });
+            ScrollArea::vertical()
+                .id_salt("chat_empty_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.set_width(panel_w);
+                    ui.set_max_width(panel_w);
+                    ui.add_space(28.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new("Ready to help")
+                                .size(16.0)
+                                .strong()
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                        ui.add_space(6.0);
+                        let mem_note = if self.memories.is_empty() {
+                            "Your PC specs are already loaded. Ask anything below.".to_string()
+                        } else {
+                            format!(
+                                "Your PC specs and {} saved Memory note{} are already loaded.",
+                                self.memories.len(),
+                                if self.memories.len() == 1 { "" } else { "s" }
+                            )
+                        };
+                        theme::wrap_label(
+                            ui,
+                            RichText::new(mem_note)
+                                .size(12.5)
+                                .color(theme::TEXT_MUTED),
+                        );
+                    });
+
+                    if !self.conversations.is_empty() {
+                        ui.add_space(22.0);
+                        let inner_w = (panel_w - 28.0).max(140.0);
+                        theme::card_frame(theme::BG_SURFACE).show(ui, |ui| {
+                            ui.set_min_width(inner_w);
+                            ui.set_max_width(inner_w);
+                            ui.label(
+                                RichText::new("CONTINUE A PREVIOUS CHAT")
+                                    .size(10.5)
+                                    .strong()
+                                    .color(theme::TEXT_MUTED),
+                            );
+                            for (i, conv) in self.conversations.iter().take(4).enumerate() {
+                                if i > 0 {
+                                    ui.add_space(4.0);
+                                    ui.separator();
+                                }
+                                ui.add_space(5.0);
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.set_max_width((inner_w - 86.0).max(100.0));
+                                        theme::wrap_label(
+                                            ui,
+                                            RichText::new(&conv.title)
+                                                .size(12.8)
+                                                .strong()
+                                                .color(theme::TEXT_PRIMARY),
+                                        );
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} · {} msg{}",
+                                                conv.updated_at,
+                                                conv.message_count,
+                                                if conv.message_count == 1 { "" } else { "s" }
+                                            ))
+                                            .size(11.0)
+                                            .color(theme::TEXT_MUTED),
+                                        );
+                                    });
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let btn = egui::Button::new(
+                                                RichText::new("Continue →")
+                                                    .size(11.5)
+                                                    .strong()
+                                                    .color(theme::ACCENT),
+                                            )
+                                            .fill(Color32::TRANSPARENT)
+                                            .stroke(Stroke::NONE);
+                                            if ui
+                                                .add(btn)
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                continue_conv_id = Some(conv.id);
+                                            }
+                                        },
+                                    );
+                                });
+                            }
+                        });
+                    }
+                });
         } else {
             // === STRUCTURED INCIDENT TIMELINE (Never yanks user to bottom!) ===
             ScrollArea::vertical()
@@ -2146,6 +2312,9 @@ impl ItGaiApp {
         if let Some(t) = copy_toast {
             self.set_toast(t);
         }
+        if let Some(cid) = continue_conv_id {
+            self.continue_saved_conversation(ctx, cid);
+        }
         if approve_clicked {
             self.approve_pending_action(ctx);
         }
@@ -2173,7 +2342,7 @@ impl ItGaiApp {
 
         match self.logs_subtab {
             LogsSubTab::Commands => self.render_command_log_subtab(ctx, ui),
-            LogsSubTab::Conversations => self.render_conversations_subtab(ui),
+            LogsSubTab::Conversations => self.render_conversations_subtab(ctx, ui),
             LogsSubTab::ShellHistory => self.render_shell_history_subtab(ui),
         }
     }
@@ -2445,7 +2614,8 @@ impl ItGaiApp {
         }
     }
 
-    fn render_conversations_subtab(&mut self, ui: &mut egui::Ui) {
+    fn render_conversations_subtab(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let mut continue_id: Option<i64> = None;
         let mut delete_id: Option<i64> = None;
         let conv_w = ui.available_width().max(200.0);
 
@@ -2484,6 +2654,9 @@ impl ItGaiApp {
                                     |ui| {
                                         if theme::danger_ghost_button(ui, "Delete").clicked() {
                                             delete_id = Some(c.id);
+                                        }
+                                        if theme::ghost_button(ui, "Continue").clicked() {
+                                            continue_id = Some(c.id);
                                         }
                                     },
                                 );
@@ -2529,6 +2702,9 @@ impl ItGaiApp {
                 }
             });
 
+        if let Some(id) = continue_id {
+            self.continue_saved_conversation(ctx, id);
+        }
         if let Some(id) = delete_id {
             let _ = self.audit_store.delete_conversation(id);
             if self.current_session_id == Some(id) {

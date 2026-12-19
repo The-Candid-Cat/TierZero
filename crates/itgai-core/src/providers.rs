@@ -716,6 +716,20 @@ pub fn summarize_chat_for_memory(
     })
 }
 
+/// Standalone background translator used if a model omitted `<plain>` or `<tech>` tags,
+/// so the user sees the answer immediately without blocking on a second API round-trip.
+pub fn translate_reply_mode_async_helper(
+    model: &ModelEntry,
+    source_text: &str,
+    to_technical: bool,
+) -> Option<String> {
+    let client = Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .ok()?;
+    translate_reply_mode(&client, model, source_text, to_technical)
+}
+
 /// Fast fallback translator when a model omits `<plain>` or `<tech>` tags in its reply.
 pub fn translate_reply_mode(
     client: &Client,

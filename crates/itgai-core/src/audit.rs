@@ -484,6 +484,39 @@ impl AuditStore {
         }
     }
 
+    /// Compact prompt summary of commands/outputs already executed during a specific conversation
+    /// so resuming a previous chat never wastes time re-running the same checks.
+    pub fn session_commands_prompt_context(&self, session_id: i64, limit: usize) -> String {
+        let Ok(conn) = self.connect() else {
+            return String::new();
+        };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT id, created_at, session_id, kind, title, reason, command,
+                    reversibility, severity, undo_command, undo_hint,
+                    needs_admin, exit_code, output, status, undone_at, depends_on_id, backup_json
+             FROM command_logs WHERE session_id = ?1 ORDER BY id DESC LIMIT ?2",
+        ) else {
+            return String::new();
+        };
+        let Ok(rows) = stmt.query_map(params![session_id, limit as i64], map_command_row) else {
+            return String::new();
+        };
+        let mut items: Vec<CommandLogEntry> = rows.flatten().collect();
+        if items.is_empty() {
+            return String::new();
+        }
+        items.reverse();
+        let mut out = String::from("\n## 6. COMMAND OUTPUTS ALREADY RUN IN THIS CHAT\n");
+        for c in items {
+            let trimmed_out: String = c.output.trim().chars().take(900).collect();
+            out.push_str(&format!(
+                "- `{}` (exit {}):\n{}\n",
+                c.command, c.exit_code, trimmed_out
+            ));
+        }
+        out
+    }
+
     // --- High-level Conversation Log ---
 
     pub fn create_conversation(&self, first_user_prompt: &str) -> Result<i64> {
