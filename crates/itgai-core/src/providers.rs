@@ -319,8 +319,10 @@ fn call_gemini(
         .trim_start_matches("models/")
         .to_string();
     let mut payload = Value::Null;
+    let mut fallback_candidates: Vec<String> = Vec::new();
+    let mut tried = vec![model_id.clone()];
 
-    for attempt in 0..2 {
+    for attempt in 0..4 {
         let url = format!(
             "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
             model_id
@@ -340,11 +342,21 @@ fn call_gemini(
         if status.is_success() {
             break;
         }
-        // Self-heal automatically if a model was deprecated (404) by querying live models for this key
-        if attempt == 0 && status == reqwest::StatusCode::NOT_FOUND {
-            let live = fetch_provider_models(ProviderKind::Gemini, &model.api_key);
-            if let Some(best) = live.into_iter().find(|m| m != &model_id) {
-                model_id = best;
+        // Self-heal automatically on 404 (deprecated) or 503/429 (free-tier high demand spike)
+        let retryable = status == reqwest::StatusCode::NOT_FOUND
+            || status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+            || status == reqwest::StatusCode::TOO_MANY_REQUESTS;
+        if retryable && attempt < 3 {
+            if fallback_candidates.is_empty() {
+                fallback_candidates = fetch_provider_models(ProviderKind::Gemini, &model.api_key);
+            }
+            if let Some(next) = fallback_candidates
+                .iter()
+                .find(|m| !tried.contains(*m))
+                .cloned()
+            {
+                tried.push(next.clone());
+                model_id = next;
                 continue;
             }
         }
