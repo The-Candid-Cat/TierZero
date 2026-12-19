@@ -1,23 +1,30 @@
-use egui::{Color32, CornerRadius, Margin, Stroke, Visuals};
+use egui::{
+    Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, RichText, Stroke,
+    TextStyle, Vec2, Visuals,
+};
+use std::sync::Arc;
 
-pub const BG_CANVAS: Color32 = Color32::from_rgb(13, 16, 23);
-pub const BG_SURFACE: Color32 = Color32::from_rgb(20, 24, 34);
-pub const BG_CARD: Color32 = Color32::from_rgb(26, 31, 45);
-pub const BG_CARD_USER: Color32 = Color32::from_rgb(38, 46, 74);
-pub const BG_INPUT: Color32 = Color32::from_rgb(18, 22, 31);
-pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(44, 52, 72);
-pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(236, 240, 248);
-pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(156, 166, 188);
-pub const ACCENT: Color32 = Color32::from_rgb(112, 134, 255);
-pub const ACCENT_SOFT: Color32 = Color32::from_rgb(38, 47, 82);
+pub const BG_CANVAS: Color32 = Color32::from_rgb(11, 13, 18);
+pub const BG_SURFACE: Color32 = Color32::from_rgb(17, 20, 28);
+pub const BG_CARD: Color32 = Color32::from_rgb(23, 27, 38);
+pub const BG_USER_BUBBLE: Color32 = Color32::from_rgb(33, 41, 66);
+pub const BG_INPUT: Color32 = Color32::from_rgb(20, 24, 34);
+pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(36, 42, 58);
+pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(240, 242, 248);
+pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(142, 151, 173);
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(104, 113, 135);
+pub const ACCENT: Color32 = Color32::from_rgb(118, 136, 255);
+pub const ACCENT_SOFT: Color32 = Color32::from_rgb(33, 40, 72);
 pub const GREEN: Color32 = Color32::from_rgb(52, 211, 153);
-pub const GREEN_SOFT: Color32 = Color32::from_rgb(18, 56, 45);
+pub const GREEN_SOFT: Color32 = Color32::from_rgb(18, 52, 42);
 pub const AMBER: Color32 = Color32::from_rgb(251, 191, 36);
-pub const AMBER_SOFT: Color32 = Color32::from_rgb(66, 51, 18);
+pub const AMBER_SOFT: Color32 = Color32::from_rgb(58, 45, 18);
 pub const RED: Color32 = Color32::from_rgb(248, 113, 113);
-pub const RED_SOFT: Color32 = Color32::from_rgb(72, 26, 30);
+pub const RED_SOFT: Color32 = Color32::from_rgb(66, 24, 28);
 
 pub fn apply_theme(ctx: &egui::Context) {
+    load_native_fonts(ctx);
+
     let mut visuals = Visuals::dark();
     visuals.window_fill = BG_CANVAS;
     visuals.panel_fill = BG_CANVAS;
@@ -34,8 +41,8 @@ pub fn apply_theme(ctx: &egui::Context) {
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
     visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
 
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(36, 43, 62);
-    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(36, 43, 62);
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(32, 38, 54);
+    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(32, 38, 54);
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, ACCENT);
     visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
 
@@ -49,10 +56,77 @@ pub fn apply_theme(ctx: &egui::Context) {
     ctx.set_visuals(visuals);
 
     let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = egui::vec2(8.0, 8.0);
-    style.spacing.button_padding = egui::vec2(10.0, 6.0);
-    style.spacing.window_margin = Margin::same(10);
+    style.spacing.item_spacing = Vec2::new(8.0, 8.0);
+    style.spacing.button_padding = Vec2::new(11.0, 6.0);
+    style.spacing.window_margin = Margin::same(12);
+    style.spacing.scroll.bar_width = 5.0;
+
+    style.text_styles.insert(
+        TextStyle::Body,
+        FontId::new(13.5, FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        TextStyle::Button,
+        FontId::new(12.5, FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        TextStyle::Small,
+        FontId::new(11.5, FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        TextStyle::Monospace,
+        FontId::new(12.0, FontFamily::Monospace),
+    );
+    style.text_styles.insert(
+        TextStyle::Heading,
+        FontId::new(16.5, FontFamily::Proportional),
+    );
+
     ctx.set_style(style);
+}
+
+fn load_native_fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+
+    let sans_candidates: &[&str] = &[
+        "/usr/share/fonts/adwaita-sans-fonts/AdwaitaSans-Regular.ttf",
+        "/usr/share/fonts/inter-fonts/Inter-Regular.ttf",
+        "/usr/share/fonts/abattis-cantarell-fonts/Cantarell-Regular.otf",
+        "/usr/share/fonts/google-noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+        "C:\\Windows\\Fonts\\segoeui.ttf",
+    ];
+    for path in sans_candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts
+                .font_data
+                .insert("native_sans".into(), Arc::new(FontData::from_owned(bytes)));
+            if let Some(fam) = fonts.families.get_mut(&FontFamily::Proportional) {
+                fam.insert(0, "native_sans".into());
+            }
+            break;
+        }
+    }
+
+    let mono_candidates: &[&str] = &[
+        "/usr/share/fonts/jetbrains-mono-fonts/JetBrainsMono-Regular.otf",
+        "/usr/share/fonts/adwaita-mono-fonts/AdwaitaMono-Regular.ttf",
+        "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
+        "C:\\Windows\\Fonts\\consola.ttf",
+    ];
+    for path in mono_candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts
+                .font_data
+                .insert("native_mono".into(), Arc::new(FontData::from_owned(bytes)));
+            if let Some(fam) = fonts.families.get_mut(&FontFamily::Monospace) {
+                fam.insert(0, "native_mono".into());
+            }
+            break;
+        }
+    }
+
+    ctx.set_fonts(fonts);
 }
 
 pub fn card_frame(fill: Color32) -> egui::Frame {
@@ -60,15 +134,81 @@ pub fn card_frame(fill: Color32) -> egui::Frame {
         .fill(fill)
         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
         .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::same(10))
+        .inner_margin(Margin::symmetric(14, 12))
+}
+
+pub fn input_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(BG_INPUT)
+        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(12, 9))
 }
 
 pub fn badge(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
     egui::Frame::new()
         .fill(bg)
         .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::symmetric(6, 2))
+        .inner_margin(Margin::symmetric(7, 3))
         .show(ui, |ui| {
-            ui.label(egui::RichText::new(text).color(fg).size(11.0).strong());
+            ui.label(RichText::new(text).color(fg).size(11.0).strong());
         });
+}
+
+pub fn header_pill(ui: &mut egui::Ui, label: &str, active: bool, fg: Color32, bg: Color32) -> egui::Response {
+    let btn = egui::Button::new(
+        RichText::new(label)
+            .size(11.5)
+            .strong()
+            .color(if active { fg } else { TEXT_SECONDARY }),
+    )
+    .fill(if active { bg } else { Color32::TRANSPARENT })
+    .stroke(Stroke::new(
+        1.0_f32,
+        if active { Color32::TRANSPARENT } else { BORDER_SUBTLE },
+    ))
+    .corner_radius(CornerRadius::same(7))
+    .min_size(Vec2::new(0.0, 26.0));
+    ui.add(btn)
+}
+
+pub fn stat_chip(ui: &mut egui::Ui, label: &str, value: &str, warn: bool) {
+    egui::Frame::new()
+        .fill(if warn { AMBER_SOFT } else { BG_CARD })
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(8, 3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.label(RichText::new(label).size(11.0).color(TEXT_MUTED));
+                ui.label(
+                    RichText::new(value)
+                        .size(11.5)
+                        .strong()
+                        .color(if warn { AMBER } else { TEXT_PRIMARY }),
+                );
+            });
+        });
+}
+
+pub fn nav_tab(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
+    let text = RichText::new(label)
+        .size(13.0)
+        .strong()
+        .color(if selected { TEXT_PRIMARY } else { TEXT_SECONDARY });
+    let btn = egui::Button::new(text)
+        .fill(Color32::TRANSPARENT)
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(6))
+        .min_size(Vec2::new(0.0, 28.0));
+    let resp = ui.add(btn);
+    if selected {
+        let rect = resp.rect;
+        let y = rect.bottom() + 2.0;
+        ui.painter().line_segment(
+            [egui::pos2(rect.left() + 6.0, y), egui::pos2(rect.right() - 6.0, y)],
+            Stroke::new(2.0_f32, ACCENT),
+        );
+    }
+    resp
 }

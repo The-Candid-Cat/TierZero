@@ -1,5 +1,5 @@
 use crate::theme;
-use egui::{Color32, CornerRadius, RichText, ScrollArea, Stroke, TextEdit, Vec2, ViewportCommand};
+use egui::{Color32, CornerRadius, Margin, RichText, ScrollArea, Stroke, TextEdit, Vec2, ViewportCommand};
 use itgai_core::memory::NewMemoryEntry;
 use itgai_core::{
     execute_approved_action, load_shell_history, open_path_in_file_manager, read_clipboard_text,
@@ -44,7 +44,6 @@ pub struct ItGaiApp {
     memory_store: MemoryStore,
     audit_store: AuditStore,
 
-    // Cached lists for UI tabs
     memories: Vec<MemoryEntry>,
     memory_search: String,
     command_logs: Vec<CommandLogEntry>,
@@ -53,10 +52,8 @@ pub struct ItGaiApp {
     shell_history: ShellHistoryReport,
     shell_search: String,
 
-    // Active cascade undo confirmation modal
     pending_undo_plan: Option<UndoPlan>,
 
-    // Add memory form
     show_add_memory: bool,
     new_mem_title: String,
     new_mem_category: String,
@@ -66,7 +63,6 @@ pub struct ItGaiApp {
     new_mem_revert: String,
     new_mem_tags: String,
 
-    // Active chat session
     current_session_id: Option<i64>,
     messages: Vec<ChatMessage>,
     input_text: String,
@@ -75,14 +71,9 @@ pub struct ItGaiApp {
     thinking_label: String,
     cost: CostTracker,
     toast: Option<String>,
-
-    // Settings UI state
     show_api_key: bool,
 
-    // Subtle background crash/health dot (not a task manager)
     pulse: HealthPulse,
-
-    // Worker bridge
     tx: Sender<WorkerEvent>,
     rx: Receiver<WorkerEvent>,
 }
@@ -104,7 +95,6 @@ impl ItGaiApp {
 
         let (tx, rx) = mpsc::channel::<WorkerEvent>();
 
-        // Quiet background crash-alert check every 15s
         let pulse_tx = tx.clone();
         let repaint_ctx = cc.egui_ctx.clone();
         thread::spawn(move || loop {
@@ -113,7 +103,7 @@ impl ItGaiApp {
                 break;
             }
             repaint_ctx.request_repaint();
-            thread::sleep(Duration::from_secs(15));
+            thread::sleep(Duration::from_secs(12));
         });
 
         let initial_pulse = HealthPulse {
@@ -121,13 +111,14 @@ impl ItGaiApp {
             ram_used_gb: 0.0,
             ram_total_gb: profile.total_ram_gb,
             ram_pct: 0.0,
-            gpu_summary: "checking…".into(),
+            gpu_short: "—".into(),
+            gpu_summary: "—".into(),
             disk_free_gb: 0.0,
             disk_used_pct: 0.0,
             top_ram_process: String::new(),
             recent_error_count: 0,
             status: "healthy".into(),
-            summary: "Ready".into(),
+            summary: "Healthy".into(),
         };
 
         Self {
@@ -234,9 +225,9 @@ impl ItGaiApp {
         self.pending_action = None;
         self.is_thinking = true;
         self.thinking_label = if self.config.has_api_key() {
-            "Checking context, inspecting terminal & reasoning…".into()
+            "Investigating…".into()
         } else {
-            "Running live read-only checks…".into()
+            "Checking…".into()
         };
 
         let history = self.messages[..self.messages.len().saturating_sub(1)].to_vec();
@@ -272,7 +263,7 @@ impl ItGaiApp {
 
         let session_id = self.current_session_id.unwrap_or(0);
         self.is_thinking = true;
-        self.thinking_label = format!("Running: {}…", pending.action.title);
+        self.thinking_label = format!("Running {}…", pending.action.title);
 
         let config = self.config.clone();
         let profile = self.profile.clone();
@@ -332,10 +323,7 @@ impl ItGaiApp {
             {
                 last.action_status = Some("cancelled".into());
             }
-            let text = format!(
-                "Cancelled \"{}\" — nothing was changed on your computer.",
-                pending.action.title
-            );
+            let text = format!("Skipped \"{}\".", pending.action.title);
             if let Some(sid) = self.current_session_id {
                 let _ = self
                     .audit_store
@@ -362,7 +350,7 @@ impl ItGaiApp {
                 self.pending_undo_plan = Some(plan);
             }
             Err(e) => {
-                self.toast = Some(format!("Cannot undo: {}", e));
+                self.toast = Some(e.to_string());
             }
         }
     }
@@ -372,7 +360,7 @@ impl ItGaiApp {
             return;
         };
         self.is_thinking = true;
-        self.thinking_label = format!("Undoing step #{}…", plan.target.id);
+        self.thinking_label = format!("Undoing #{}…", plan.target.id);
         let audit = self.audit_store.clone();
         let tx = self.tx.clone();
         let repaint_ctx = ctx.clone();
@@ -421,7 +409,7 @@ impl ItGaiApp {
                 }
                 WorkerEvent::ProfileRefreshed(p) => {
                     self.profile = p;
-                    self.toast = Some("Machine profile refreshed.".into());
+                    self.toast = Some("Profile updated".into());
                 }
                 WorkerEvent::UndoDone(res) => {
                     self.is_thinking = false;
@@ -429,11 +417,12 @@ impl ItGaiApp {
                     self.reload_logs();
                     match res {
                         Ok(report) => {
-                            if let Some((_, err)) = report.failed_step {
-                                self.toast = Some(err);
-                            } else {
-                                self.toast = Some(report.summary);
-                            }
+                            self.toast = Some(
+                                report
+                                    .failed_step
+                                    .map(|(_, err)| err)
+                                    .unwrap_or(report.summary),
+                            );
                         }
                         Err(e) => {
                             self.toast = Some(format!("Undo error: {}", e));
@@ -464,7 +453,7 @@ impl ItGaiApp {
                             }
                             if agent_resp.memory_updated {
                                 self.reload_memories();
-                                self.toast = Some("Saved to Machine Memory.".into());
+                                self.toast = Some("Saved to Memory".into());
                             }
                             if agent_resp.logs_updated {
                                 self.reload_logs();
@@ -474,10 +463,7 @@ impl ItGaiApp {
                         Err(err) => {
                             self.messages.push(ChatMessage {
                                 role: ChatRole::Assistant,
-                                text: format!(
-                                    "Hit a snag talking to Claude:\n\n`{}`\n\nCheck your API key or internet connection in Settings.",
-                                    err
-                                ),
+                                text: format!("Claude error:\n\n```\n{}\n```", err),
                                 reasoning: None,
                                 model_used: Some("Error".into()),
                                 tool_traces: Vec::new(),
@@ -505,7 +491,7 @@ impl ItGaiApp {
     fn toggle_mini_mode(&mut self, ctx: &egui::Context) {
         self.mini_mode = !self.mini_mode;
         if self.mini_mode {
-            ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(300.0, 48.0)));
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(310.0, 48.0)));
         } else {
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(480.0, 700.0)));
         }
@@ -516,7 +502,7 @@ impl ItGaiApp {
             .frame(
                 egui::Frame::new()
                     .fill(theme::BG_SURFACE)
-                    .inner_margin(egui::Margin::symmetric(10, 8)),
+                    .inner_margin(Margin::symmetric(12, 8)),
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
@@ -534,21 +520,24 @@ impl ItGaiApp {
                         format!("{} alert", self.pulse.recent_error_count)
                     } else {
                         format!(
-                            "CPU {:.0}% · RAM {:.0}% · Disk {:.0}%",
-                            self.pulse.cpu_pct, self.pulse.ram_pct, self.pulse.disk_used_pct
+                            "CPU {:.0}% · RAM {:.0}% · GPU {}",
+                            self.pulse.cpu_pct, self.pulse.ram_pct, self.pulse.gpu_short
                         )
                     };
                     ui.label(
                         RichText::new(status_text)
-                            .size(11.0)
+                            .size(11.5)
                             .color(theme::TEXT_SECONDARY),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let btn = egui::Button::new(
-                            RichText::new("Ask").color(Color32::WHITE).strong().size(12.0),
+                            RichText::new("Open")
+                                .color(Color32::WHITE)
+                                .strong()
+                                .size(12.0),
                         )
                         .fill(theme::ACCENT)
-                        .corner_radius(CornerRadius::same(6));
+                        .corner_radius(CornerRadius::same(7));
                         if ui.add(btn).clicked() {
                             self.toggle_mini_mode(ctx);
                         }
@@ -558,8 +547,9 @@ impl ItGaiApp {
     }
 
     fn render_header(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        // Row 1: Brand + uniform compact controls
         ui.horizontal(|ui| {
-            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(11.0), egui::Sense::hover());
+            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
             ui.painter()
                 .circle_filled(rect.center(), 4.5, self.pulse_color());
             resp.on_hover_text(&self.pulse.summary);
@@ -572,85 +562,32 @@ impl ItGaiApp {
             );
 
             if self.config.has_api_key() {
-                let label = if self.cost.estimated_usd > 0.0 {
-                    format!("Claude · {}", self.cost.display_cents())
-                } else {
-                    "Claude".into()
-                };
-                theme::badge(ui, &label, theme::ACCENT, theme::ACCENT_SOFT);
+                if self.cost.estimated_usd > 0.0 {
+                    theme::badge(ui, &self.cost.display_cents(), theme::ACCENT, theme::ACCENT_SOFT);
+                }
             } else {
-                theme::badge(ui, "Local Mode", theme::AMBER, theme::AMBER_SOFT);
+                theme::badge(ui, "Local", theme::AMBER, theme::AMBER_SOFT);
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .small_button("Mini")
-                    .on_hover_text("Collapse into a tiny floating pill")
+                ui.spacing_mut().item_spacing.x = 5.0;
+
+                if theme::header_pill(ui, "Mini", false, theme::TEXT_PRIMARY, theme::BG_CARD)
+                    .on_hover_text("Collapse to floating bar")
                     .clicked()
                 {
                     self.toggle_mini_mode(ctx);
                 }
 
-                // 1-click Plain English / Technical toggle
-                let mode_btn = egui::Button::new(
-                    RichText::new(if self.config.technical_mode {
-                        "Tech"
-                    } else {
-                        "Plain"
-                    })
-                    .size(11.5)
-                    .strong()
-                    .color(if self.config.technical_mode {
-                        theme::AMBER
-                    } else {
-                        theme::GREEN
-                    }),
+                if theme::header_pill(
+                    ui,
+                    if self.config.always_on_top { "Pinned" } else { "Pin" },
+                    self.config.always_on_top,
+                    theme::ACCENT,
+                    theme::ACCENT_SOFT,
                 )
-                .fill(if self.config.technical_mode {
-                    theme::AMBER_SOFT
-                } else {
-                    theme::GREEN_SOFT
-                });
-                if ui
-                    .add(mode_btn)
-                    .on_hover_text(if self.config.technical_mode {
-                        "Technical language is default (click to switch to Plain English)"
-                    } else {
-                        "Plain non-technical language is default (click to switch to Technical mode)"
-                    })
-                    .clicked()
-                {
-                    self.config.technical_mode = !self.config.technical_mode;
-                    let _ = self.config.save();
-                    self.toast = Some(if self.config.technical_mode {
-                        "Switched default to Technical mode.".into()
-                    } else {
-                        "Switched default to Plain English.".into()
-                    });
-                }
-
-                let pin_btn = egui::Button::new(
-                    RichText::new(if self.config.always_on_top {
-                        "Pinned"
-                    } else {
-                        "Pin"
-                    })
-                    .size(11.5)
-                    .color(if self.config.always_on_top {
-                        theme::ACCENT
-                    } else {
-                        theme::TEXT_SECONDARY
-                    }),
-                )
-                .fill(if self.config.always_on_top {
-                    theme::ACCENT_SOFT
-                } else {
-                    theme::BG_CARD
-                });
-                if ui
-                    .add(pin_btn)
-                    .on_hover_text("Keep widget floating above other windows")
-                    .clicked()
+                .on_hover_text("Keep window on top")
+                .clicked()
                 {
                     self.config.always_on_top = !self.config.always_on_top;
                     let level = if self.config.always_on_top {
@@ -662,10 +599,31 @@ impl ItGaiApp {
                     let _ = self.config.save();
                 }
 
+                if theme::header_pill(
+                    ui,
+                    if self.config.technical_mode { "Tech" } else { "Plain" },
+                    true,
+                    if self.config.technical_mode {
+                        theme::AMBER
+                    } else {
+                        theme::GREEN
+                    },
+                    if self.config.technical_mode {
+                        theme::AMBER_SOFT
+                    } else {
+                        theme::GREEN_SOFT
+                    },
+                )
+                .on_hover_text("Toggle Plain English vs Technical mode")
+                .clicked()
+                {
+                    self.config.technical_mode = !self.config.technical_mode;
+                    let _ = self.config.save();
+                }
+
                 if !self.messages.is_empty() && self.tab == ActiveTab::Ask {
-                    if ui
-                        .small_button("New")
-                        .on_hover_text("Start a fresh chat (current chat is saved in Logs)")
+                    if theme::header_pill(ui, "New", false, theme::TEXT_PRIMARY, theme::BG_CARD)
+                        .on_hover_text("New chat")
                         .clicked()
                     {
                         self.messages.clear();
@@ -676,26 +634,36 @@ impl ItGaiApp {
             });
         });
 
-        ui.add_space(4.0);
+        ui.add_space(6.0);
 
-        // Compact live health strip (CPU · RAM · Disk · GPU)
+        // Row 2: Scannable visual stat chips (CPU · RAM · Disk · GPU)
         ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(format!(
-                    "CPU {:.0}%  ·  RAM {:.1}/{:.1} GB  ·  Disk {:.0}%  ·  GPU: {}",
-                    self.pulse.cpu_pct,
-                    self.pulse.ram_used_gb,
-                    self.pulse.ram_total_gb,
-                    self.pulse.disk_used_pct,
-                    self.pulse.gpu_summary
-                ))
-                .size(11.0)
-                .color(theme::TEXT_SECONDARY),
+            ui.spacing_mut().item_spacing.x = 6.0;
+            theme::stat_chip(
+                ui,
+                "CPU",
+                &format!("{:.0}%", self.pulse.cpu_pct),
+                self.pulse.cpu_pct > 85.0,
             );
+            theme::stat_chip(
+                ui,
+                "RAM",
+                &format!("{:.0}%", self.pulse.ram_pct),
+                self.pulse.ram_pct > 85.0,
+            );
+            theme::stat_chip(
+                ui,
+                "Disk",
+                &format!("{:.0}%", self.pulse.disk_used_pct),
+                self.pulse.disk_used_pct > 90.0,
+            );
+            if self.pulse.gpu_short != "n/a" {
+                theme::stat_chip(ui, "GPU", &self.pulse.gpu_short, false);
+            }
             if self.pulse.recent_error_count > 0 {
                 theme::badge(
                     ui,
-                    &format!("{} alert(s)", self.pulse.recent_error_count),
+                    &format!("{} alert", self.pulse.recent_error_count),
                     theme::RED,
                     theme::RED_SOFT,
                 );
@@ -704,43 +672,32 @@ impl ItGaiApp {
 
         ui.add_space(6.0);
 
-        // Clean navigation tabs
+        // Row 3: Clean borderless underline tab bar
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
             let tabs = [
                 (ActiveTab::Ask, "Ask".to_string()),
-                (ActiveTab::Logs, format!("Logs ({})", self.command_logs.len())),
-                (ActiveTab::Memory, format!("Memory ({})", self.memories.len())),
+                (
+                    ActiveTab::Logs,
+                    if self.command_logs.is_empty() {
+                        "Logs".to_string()
+                    } else {
+                        format!("Logs · {}", self.command_logs.len())
+                    },
+                ),
+                (
+                    ActiveTab::Memory,
+                    if self.memories.is_empty() {
+                        "Memory".to_string()
+                    } else {
+                        format!("Memory · {}", self.memories.len())
+                    },
+                ),
                 (ActiveTab::MyPc, "My PC".to_string()),
                 (ActiveTab::Settings, "Settings".to_string()),
             ];
             for (t, label) in tabs {
-                let selected = self.tab == t;
-                let btn = egui::Button::new(
-                    RichText::new(label)
-                        .size(12.0)
-                        .strong()
-                        .color(if selected {
-                            Color32::WHITE
-                        } else {
-                            theme::TEXT_SECONDARY
-                        }),
-                )
-                .fill(if selected {
-                    theme::ACCENT
-                } else {
-                    theme::BG_SURFACE
-                })
-                .stroke(Stroke::new(
-                    1.0_f32,
-                    if selected {
-                        theme::ACCENT
-                    } else {
-                        theme::BORDER_SUBTLE
-                    },
-                ))
-                .corner_radius(CornerRadius::same(7));
-
-                if ui.add(btn).clicked() {
+                if theme::nav_tab(ui, &label, self.tab == t).clicked() {
                     self.tab = t;
                     match t {
                         ActiveTab::Memory => self.reload_memories(),
@@ -757,7 +714,7 @@ impl ItGaiApp {
         });
 
         if let Some(msg) = self.toast.clone() {
-            ui.add_space(4.0);
+            ui.add_space(6.0);
             ui.horizontal(|ui| {
                 theme::badge(ui, &msg, theme::GREEN, theme::GREEN_SOFT);
                 if ui.small_button("×").clicked() {
@@ -767,481 +724,25 @@ impl ItGaiApp {
         }
     }
 
-    fn render_ask_tab(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        let mut quick_prompt: Option<String> = None;
-        let mut approve_clicked = false;
-        let mut cancel_clicked = false;
+    fn render_composer(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let mut to_send: Option<String> = None;
 
-        let available_h = ui.available_height();
-        let input_area_h = 92.0;
-
-        ScrollArea::vertical()
-            .id_salt("chat_scroll")
-            .max_height((available_h - input_area_h).max(160.0))
-            .stick_to_bottom(true)
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-
-                if self.messages.is_empty() {
-                    ui.add_space(8.0);
-                    theme::card_frame(theme::BG_SURFACE).show(ui, |ui| {
-                        ui.label(
-                            RichText::new("Tell me what's acting up.")
-                                .size(15.5)
-                                .strong()
-                                .color(theme::TEXT_PRIMARY),
-                        );
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(format!(
-                                "I always check your {} setup, past fixes, and recent terminal context first — run read-only terminal checks automatically, reason carefully, and explain in {}.",
-                                self.profile.os_name,
-                                if self.config.technical_mode { "technical detail" } else { "plain English" }
-                            ))
-                            .size(12.2)
-                            .color(theme::TEXT_SECONDARY),
-                        );
-                        ui.add_space(6.0);
-                        ui.horizontal_wrapped(|ui| {
-                            if self.profile.is_immutable_os {
-                                theme::badge(ui, "Bluefin / Immutable Aware", theme::GREEN, theme::GREEN_SOFT);
-                            }
-                            if self.config.extended_thinking {
-                                theme::badge(ui, "Deep Reasoning ON", theme::ACCENT, theme::ACCENT_SOFT);
-                            }
-                            theme::badge(ui, "Full Command Log + Any-Step Undo", theme::TEXT_PRIMARY, theme::BG_CARD);
-                        });
-                        if !self.config.has_api_key() {
-                            ui.add_space(6.0);
-                            ui.label(
-                                RichText::new("Running in Local Mode right now. Add your Claude API key in Settings so Claude can run any read-only terminal command directly and diagnose any snag.")
-                                    .size(11.5)
-                                    .color(theme::AMBER),
-                            );
-                        }
-                    });
-
-                    ui.add_space(10.0);
-                    ui.label(
-                        RichText::new("Quick asks")
-                            .size(12.0)
-                            .strong()
-                            .color(theme::TEXT_SECONDARY),
-                    );
-                    ui.add_space(4.0);
-
-                    let starters = [
-                        ("What crashed recently?", "What crashed or threw errors on my computer recently?"),
-                        ("Check audio & mic", "Check why my audio or microphone might be acting up."),
-                        ("Check Wi-Fi & network", "Check my Wi-Fi, DNS, and network setup."),
-                        ("What's eating disk space?", "What is taking up the most disk space in my home folder?"),
-                        ("Find recent PDFs", "Where are my recent pdf files?"),
-                    ];
-                    ui.horizontal_wrapped(|ui| {
-                        for (label, prompt) in starters {
-                            let chip = egui::Button::new(
-                                RichText::new(label).size(12.0).color(theme::TEXT_PRIMARY),
-                            )
-                            .fill(theme::BG_CARD)
-                            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-                            .corner_radius(CornerRadius::same(14));
-                            if ui.add(chip).clicked() {
-                                quick_prompt = Some(prompt.to_string());
-                            }
-                        }
-                    });
-                } else {
-                    for (idx, msg) in self.messages.iter().enumerate() {
-                        ui.add_space(4.0);
-                        let is_user = msg.role == ChatRole::User;
-                        let fill = if is_user {
-                            theme::BG_CARD_USER
-                        } else {
-                            theme::BG_CARD
-                        };
-
-                        theme::card_frame(fill).show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(if is_user { "You" } else { "IT gAI" })
-                                        .size(11.5)
-                                        .strong()
-                                        .color(if is_user {
-                                            theme::ACCENT
-                                        } else {
-                                            theme::GREEN
-                                        }),
-                                );
-                                if let Some(ref m) = msg.model_used {
-                                    ui.label(
-                                        RichText::new(format!("· {}", m))
-                                            .size(10.5)
-                                            .color(theme::TEXT_SECONDARY),
-                                    );
-                                }
-                                if msg.redactions_count > 0 {
-                                    theme::badge(
-                                        ui,
-                                        &format!(
-                                            "{} secret{} redacted",
-                                            msg.redactions_count,
-                                            if msg.redactions_count == 1 { "" } else { "s" }
-                                        ),
-                                        theme::GREEN,
-                                        theme::GREEN_SOFT,
-                                    );
-                                }
-                            });
-
-                            ui.add_space(4.0);
-                            render_formatted_text(ui, &msg.text);
-
-                            // Collapsible Extended Thinking / Reasoning drawer
-                            if let Some(ref reasoning) = msg.reasoning {
-                                ui.add_space(5.0);
-                                egui::CollapsingHeader::new(
-                                    RichText::new("How IT gAI reasoned this through")
-                                        .size(11.0)
-                                        .color(theme::ACCENT),
-                                )
-                                .id_salt(format!("reason_{}", idx))
-                                .show(ui, |ui| {
-                                    egui::Frame::new()
-                                        .fill(theme::BG_INPUT)
-                                        .corner_radius(CornerRadius::same(6))
-                                        .inner_margin(egui::Margin::same(7))
-                                        .show(ui, |ui| {
-                                            ui.label(
-                                                RichText::new(reasoning)
-                                                    .size(11.0)
-                                                    .color(theme::TEXT_SECONDARY),
-                                            );
-                                        });
-                                });
-                            }
-
-                            // Clickable file results
-                            if !msg.file_matches.is_empty() {
-                                ui.add_space(6.0);
-                                for f in &msg.file_matches {
-                                    egui::Frame::new()
-                                        .fill(theme::BG_SURFACE)
-                                        .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-                                        .corner_radius(CornerRadius::same(7))
-                                        .inner_margin(egui::Margin::same(7))
-                                        .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.vertical(|ui| {
-                                                    ui.label(
-                                                        RichText::new(&f.name)
-                                                            .strong()
-                                                            .size(12.5)
-                                                            .color(theme::TEXT_PRIMARY),
-                                                    );
-                                                    ui.label(
-                                                        RichText::new(format!(
-                                                            "{} · {}",
-                                                            itgai_core::tools::format_bytes(
-                                                                f.size_bytes
-                                                            ),
-                                                            f.modified
-                                                        ))
-                                                        .size(11.0)
-                                                        .color(theme::TEXT_SECONDARY),
-                                                    );
-                                                    ui.label(
-                                                        RichText::new(&f.path)
-                                                            .size(10.5)
-                                                            .color(theme::TEXT_SECONDARY),
-                                                    );
-                                                });
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(
-                                                        egui::Align::Center,
-                                                    ),
-                                                    |ui| {
-                                                        if ui.small_button("Open Folder").clicked() {
-                                                            let _ =
-                                                                open_path_in_file_manager(&f.path);
-                                                        }
-                                                    },
-                                                );
-                                            });
-                                        });
-                                    ui.add_space(3.0);
-                                }
-                            }
-
-                            // Severity-calibrated Action Card (calm for reversible, red danger warning for irreversible)
-                            if let Some(ref action) = msg.proposed_action {
-                                ui.add_space(8.0);
-                                let is_irreversible = action.reversibility == "irreversible"
-                                    || action.severity == "catastrophic";
-                                let border_color = if is_irreversible {
-                                    theme::RED
-                                } else {
-                                    theme::ACCENT
-                                };
-                                let card_bg = if is_irreversible {
-                                    Color32::from_rgb(42, 18, 22)
-                                } else {
-                                    theme::BG_SURFACE
-                                };
-
-                                egui::Frame::new()
-                                    .fill(card_bg)
-                                    .stroke(Stroke::new(
-                                        if is_irreversible { 1.8_f32 } else { 1.2_f32 },
-                                        border_color,
-                                    ))
-                                    .corner_radius(CornerRadius::same(9))
-                                    .inner_margin(egui::Margin::same(10))
-                                    .show(ui, |ui| {
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.label(
-                                                RichText::new(&action.title)
-                                                    .strong()
-                                                    .size(13.0)
-                                                    .color(theme::TEXT_PRIMARY),
-                                            );
-                                            if is_irreversible {
-                                                theme::badge(
-                                                    ui,
-                                                    "IRREVERSIBLE — APPROVAL REQUIRED",
-                                                    theme::RED,
-                                                    theme::RED_SOFT,
-                                                );
-                                            } else {
-                                                theme::badge(
-                                                    ui,
-                                                    "REVERSIBLE · UNDOABLE",
-                                                    theme::GREEN,
-                                                    theme::GREEN_SOFT,
-                                                );
-                                            }
-                                            if action.needs_admin {
-                                                theme::badge(
-                                                    ui,
-                                                    "ADMIN",
-                                                    theme::AMBER,
-                                                    theme::AMBER_SOFT,
-                                                );
-                                            }
-                                        });
-
-                                        ui.add_space(4.0);
-                                        ui.label(
-                                            RichText::new(&action.explanation)
-                                                .size(12.2)
-                                                .color(theme::TEXT_PRIMARY),
-                                        );
-
-                                        if !action.consequence_plain.trim().is_empty() {
-                                            ui.add_space(5.0);
-                                            egui::Frame::new()
-                                                .fill(if is_irreversible {
-                                                    theme::RED_SOFT
-                                                } else {
-                                                    theme::BG_INPUT
-                                                })
-                                                .corner_radius(CornerRadius::same(6))
-                                                .inner_margin(egui::Margin::same(7))
-                                                .show(ui, |ui| {
-                                                    ui.label(
-                                                        RichText::new(format!(
-                                                            "{}{}",
-                                                            if is_irreversible {
-                                                                "WARNING — What happens the moment this runs: "
-                                                            } else {
-                                                                "Impact: "
-                                                            },
-                                                            action.consequence_plain
-                                                        ))
-                                                        .size(11.5)
-                                                        .strong()
-                                                        .color(if is_irreversible {
-                                                            theme::RED
-                                                        } else {
-                                                            theme::TEXT_SECONDARY
-                                                        }),
-                                                    );
-                                                });
-                                        }
-
-                                        // Show command upfront in Technical mode or for irreversible actions; collapsible in Plain mode
-                                        if self.config.technical_mode || is_irreversible {
-                                            ui.add_space(5.0);
-                                            egui::Frame::new()
-                                                .fill(theme::BG_INPUT)
-                                                .corner_radius(CornerRadius::same(6))
-                                                .inner_margin(egui::Margin::same(6))
-                                                .show(ui, |ui| {
-                                                    ui.label(
-                                                        RichText::new(&action.command)
-                                                            .monospace()
-                                                            .size(11.0)
-                                                            .color(theme::TEXT_PRIMARY),
-                                                    );
-                                                });
-                                        } else {
-                                            ui.add_space(4.0);
-                                            egui::CollapsingHeader::new(
-                                                RichText::new("See exact terminal command")
-                                                    .size(11.0)
-                                                    .color(theme::TEXT_SECONDARY),
-                                            )
-                                            .id_salt(format!("cmd_prev_{}", idx))
-                                            .show(ui, |ui| {
-                                                egui::Frame::new()
-                                                    .fill(theme::BG_INPUT)
-                                                    .corner_radius(CornerRadius::same(6))
-                                                    .inner_margin(egui::Margin::same(6))
-                                                    .show(ui, |ui| {
-                                                        ui.label(
-                                                            RichText::new(&action.command)
-                                                                .monospace()
-                                                                .size(11.0)
-                                                                .color(theme::TEXT_PRIMARY),
-                                                        );
-                                                    });
-                                            });
-                                        }
-
-                                        if !action.undo_hint.is_empty() && !is_irreversible {
-                                            ui.add_space(3.0);
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "Undoable anytime: {}",
-                                                    action.undo_hint
-                                                ))
-                                                .size(11.0)
-                                                .color(theme::GREEN),
-                                            );
-                                        }
-
-                                        ui.add_space(6.0);
-                                        match msg.action_status.as_deref() {
-                                            Some("pending") if self.pending_action.is_some() => {
-                                                ui.horizontal(|ui| {
-                                                    let btn_label = if is_irreversible {
-                                                        "I Understand — Run Anyway"
-                                                    } else {
-                                                        "Run Fix"
-                                                    };
-                                                    let approve = egui::Button::new(
-                                                        RichText::new(btn_label)
-                                                            .color(Color32::WHITE)
-                                                            .strong(),
-                                                    )
-                                                    .fill(if is_irreversible {
-                                                        Color32::from_rgb(190, 45, 55)
-                                                    } else {
-                                                        theme::ACCENT
-                                                    });
-                                                    if ui.add(approve).clicked() {
-                                                        approve_clicked = true;
-                                                    }
-                                                    if ui.button("Cancel").clicked() {
-                                                        cancel_clicked = true;
-                                                    }
-                                                });
-                                            }
-                                            Some("approved") => {
-                                                theme::badge(
-                                                    ui,
-                                                    "Executed (Logged in Logs tab)",
-                                                    theme::GREEN,
-                                                    theme::GREEN_SOFT,
-                                                );
-                                            }
-                                            Some("cancelled") => {
-                                                theme::badge(
-                                                    ui,
-                                                    "Cancelled",
-                                                    theme::TEXT_SECONDARY,
-                                                    theme::BG_CARD,
-                                                );
-                                            }
-                                            _ => {}
-                                        }
-                                    });
-                            }
-
-                            // Collapsible terminal checks drawer
-                            if !msg.tool_traces.is_empty() {
-                                ui.add_space(6.0);
-                                egui::CollapsingHeader::new(
-                                    RichText::new(format!(
-                                        "Terminal checks run ({} step{}, all logged)",
-                                        msg.tool_traces.len(),
-                                        if msg.tool_traces.len() == 1 { "" } else { "s" }
-                                    ))
-                                    .size(11.2)
-                                    .color(theme::TEXT_SECONDARY),
-                                )
-                                .id_salt(format!("trace_{}", idx))
-                                .default_open(self.config.technical_mode)
-                                .show(ui, |ui| {
-                                    for t in &msg.tool_traces {
-                                        ui.label(
-                                            RichText::new(format!("• {}", t.summary))
-                                                .size(11.5)
-                                                .strong()
-                                                .color(theme::ACCENT),
-                                        );
-                                        if let Some(ref c) = t.command {
-                                            ui.label(
-                                                RichText::new(format!("$ {}", c))
-                                                    .monospace()
-                                                    .size(10.8)
-                                                    .color(theme::TEXT_PRIMARY),
-                                            );
-                                        }
-                                        egui::Frame::new()
-                                            .fill(theme::BG_INPUT)
-                                            .corner_radius(CornerRadius::same(6))
-                                            .inner_margin(egui::Margin::same(6))
-                                            .show(ui, |ui| {
-                                                ui.label(
-                                                    RichText::new(&t.raw_output)
-                                                        .monospace()
-                                                        .size(10.5)
-                                                        .color(theme::TEXT_SECONDARY),
-                                                );
-                                            });
-                                        ui.add_space(4.0);
-                                    }
-                                });
-                            }
-                        });
-                    }
-
-                    if self.is_thinking {
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label(
-                                RichText::new(&self.thinking_label)
-                                    .size(12.0)
-                                    .color(theme::TEXT_SECONDARY),
-                            );
-                        });
-                    }
-                }
-            });
-
-        // Input dock
-        ui.separator();
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+
+            let clip_btn = egui::Button::new(RichText::new("+ Clip").size(12.0).color(theme::TEXT_SECONDARY))
+                .fill(theme::BG_CARD)
+                .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                .corner_radius(CornerRadius::same(9))
+                .min_size(Vec2::new(54.0, 38.0));
             if ui
-                .small_button("+ Clipboard")
-                .on_hover_text("Attach copied error text (passwords/keys automatically scrubbed)")
+                .add(clip_btn)
+                .on_hover_text("Attach copied error (secrets scrubbed)")
                 .clicked()
             {
                 match read_clipboard_text() {
                     Ok(clip) => {
-                        let (clean, count) = if self.config.redaction_enabled {
+                        let (clean, _) = if self.config.redaction_enabled {
                             redact_secrets(&clip)
                         } else {
                             (clip, 0)
@@ -1249,60 +750,469 @@ impl ItGaiApp {
                         if !self.input_text.is_empty() {
                             self.input_text.push('\n');
                         }
-                        self.input_text.push_str(&format!(
-                            "Here's the error I copied:\n```\n{}\n```",
-                            clean
-                        ));
-                        self.toast = Some(if count > 0 {
-                            format!("Attached clipboard ({} secret(s) scrubbed).", count)
-                        } else {
-                            "Attached clipboard text.".into()
-                        });
+                        self.input_text
+                            .push_str(&format!("```\n{}\n```", clean));
+                        self.toast = Some("Clipboard attached".into());
                     }
                     Err(e) => {
-                        self.toast = Some(format!("Clipboard: {}", e));
+                        self.toast = Some(e.to_string());
                     }
                 }
             }
-            ui.label(
-                RichText::new(if self.config.technical_mode {
-                    "Technical replies · Secret redaction ON"
-                } else {
-                    "Plain English · Secret redaction ON"
-                })
-                .size(10.5)
-                .color(theme::TEXT_SECONDARY),
-            );
-        });
 
-        ui.horizontal(|ui| {
-            let input_w = (ui.available_width() - 68.0).max(120.0);
-            let resp = ui.add_sized(
-                [input_w, 42.0],
-                TextEdit::multiline(&mut self.input_text)
-                    .hint_text("Describe any snag… (Enter to send)")
-                    .desired_rows(2),
-            );
-
-            let enter_pressed = resp.has_focus()
-                && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
-            if enter_pressed {
-                if self.input_text.ends_with('\n') {
-                    self.input_text.pop();
+            let box_w = (ui.available_width() - 68.0).max(120.0);
+            theme::input_frame().show(ui, |ui| {
+                ui.set_width(box_w - 24.0);
+                let resp = ui.add(
+                    TextEdit::multiline(&mut self.input_text)
+                        .frame(false)
+                        .hint_text("Ask anything…")
+                        .desired_rows(1)
+                        .desired_width(f32::INFINITY),
+                );
+                let enter_pressed = resp.has_focus()
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
+                if enter_pressed {
+                    if self.input_text.ends_with('\n') {
+                        self.input_text.pop();
+                    }
+                    to_send = Some(std::mem::take(&mut self.input_text));
                 }
-                let msg = std::mem::take(&mut self.input_text);
-                quick_prompt = Some(msg);
-            }
+            });
 
-            let send_btn = egui::Button::new(RichText::new("Ask").color(Color32::WHITE).strong())
-                .fill(theme::ACCENT)
-                .min_size(Vec2::new(58.0, 42.0));
+            let send_btn = egui::Button::new(
+                RichText::new("Ask")
+                    .size(13.0)
+                    .color(Color32::WHITE)
+                    .strong(),
+            )
+            .fill(theme::ACCENT)
+            .corner_radius(CornerRadius::same(9))
+            .min_size(Vec2::new(56.0, 38.0));
             if ui.add_enabled(!self.is_thinking, send_btn).clicked() {
-                let msg = std::mem::take(&mut self.input_text);
-                quick_prompt = Some(msg);
+                to_send = Some(std::mem::take(&mut self.input_text));
             }
         });
 
+        if let Some(prompt) = to_send {
+            self.send_user_message(ctx, prompt);
+        }
+    }
+
+    fn render_ask_tab(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let mut quick_prompt: Option<String> = None;
+        let mut approve_clicked = false;
+        let mut cancel_clicked = false;
+        let mut go_settings = false;
+
+        ScrollArea::vertical()
+            .id_salt("chat_scroll")
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+
+                if self.messages.is_empty() {
+                    ui.add_space(28.0);
+                    ui.label(
+                        RichText::new("What's acting up?")
+                            .size(20.0)
+                            .strong()
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "{} · {}",
+                            self.profile.os_name,
+                            if self.config.has_api_key() {
+                                "Claude ready"
+                            } else {
+                                "Local Mode"
+                            }
+                        ))
+                        .size(12.5)
+                        .color(theme::TEXT_MUTED),
+                    );
+
+                    ui.add_space(16.0);
+                    let starters = [
+                        ("Recent crashes", "What crashed or threw errors recently?"),
+                        ("Audio & mic", "Check my audio devices and microphone."),
+                        ("Wi-Fi & network", "Check my Wi-Fi and network status."),
+                        ("Disk space", "What's taking up disk space?"),
+                        ("Find PDFs", "Where are my recent pdf files?"),
+                    ];
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                        for (label, prompt) in starters {
+                            let chip = egui::Button::new(
+                                RichText::new(label)
+                                    .size(12.5)
+                                    .color(theme::TEXT_PRIMARY),
+                            )
+                            .fill(theme::BG_CARD)
+                            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(16))
+                            .min_size(Vec2::new(0.0, 32.0));
+                            if ui.add(chip).clicked() {
+                                quick_prompt = Some(prompt.to_string());
+                            }
+                        }
+                    });
+
+                    if !self.config.has_api_key() {
+                        ui.add_space(18.0);
+                        let key_btn = egui::Button::new(
+                            RichText::new("Add Claude API key →")
+                                .size(12.0)
+                                .color(theme::ACCENT),
+                        )
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::NONE);
+                        if ui.add(key_btn).clicked() {
+                            go_settings = true;
+                        }
+                    }
+                } else {
+                    for (idx, msg) in self.messages.iter().enumerate() {
+                        let is_user = msg.role == ChatRole::User;
+                        ui.add_space(if is_user { 12.0 } else { 8.0 });
+
+                        if is_user {
+                            // Clean compact user bubble (no redundant "You" label)
+                            egui::Frame::new()
+                                .fill(theme::BG_USER_BUBBLE)
+                                .corner_radius(CornerRadius::same(12))
+                                .inner_margin(Margin::symmetric(14, 10))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    render_formatted_text(ui, &msg.text);
+                                });
+                        } else {
+                            // Frameless clean editorial reply (no box-in-box clutter)
+                            egui::Frame::new()
+                                .inner_margin(Margin::symmetric(4, 4))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+
+                                    if msg.redactions_count > 0 {
+                                        theme::badge(
+                                            ui,
+                                            &format!(
+                                                "{} secret{} redacted",
+                                                msg.redactions_count,
+                                                if msg.redactions_count == 1 { "" } else { "s" }
+                                            ),
+                                            theme::GREEN,
+                                            theme::GREEN_SOFT,
+                                        );
+                                        ui.add_space(4.0);
+                                    }
+
+                                    render_formatted_text(ui, &msg.text);
+
+                                    if let Some(ref reasoning) = msg.reasoning {
+                                        ui.add_space(6.0);
+                                        egui::CollapsingHeader::new(
+                                            RichText::new("Reasoning")
+                                                .size(11.5)
+                                                .color(theme::TEXT_MUTED),
+                                        )
+                                        .id_salt(format!("reason_{}", idx))
+                                        .show(ui, |ui| {
+                                            egui::Frame::new()
+                                                .fill(theme::BG_SURFACE)
+                                                .corner_radius(CornerRadius::same(8))
+                                                .inner_margin(Margin::same(10))
+                                                .show(ui, |ui| {
+                                                    ui.label(
+                                                        RichText::new(reasoning)
+                                                            .size(12.0)
+                                                            .color(theme::TEXT_SECONDARY),
+                                                    );
+                                                });
+                                        });
+                                    }
+
+                                    if !msg.file_matches.is_empty() {
+                                        ui.add_space(8.0);
+                                        for f in &msg.file_matches {
+                                            egui::Frame::new()
+                                                .fill(theme::BG_CARD)
+                                                .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                                                .corner_radius(CornerRadius::same(8))
+                                                .inner_margin(Margin::symmetric(12, 8))
+                                                .show(ui, |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        ui.vertical(|ui| {
+                                                            ui.label(
+                                                                RichText::new(&f.name)
+                                                                    .strong()
+                                                                    .size(13.0)
+                                                                    .color(theme::TEXT_PRIMARY),
+                                                            );
+                                                            ui.label(
+                                                                RichText::new(format!(
+                                                                    "{} · {}",
+                                                                    itgai_core::tools::format_bytes(
+                                                                        f.size_bytes
+                                                                    ),
+                                                                    f.modified
+                                                                ))
+                                                                .size(11.5)
+                                                                .color(theme::TEXT_MUTED),
+                                                            );
+                                                        });
+                                                        ui.with_layout(
+                                                            egui::Layout::right_to_left(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                if ui.button("Open").clicked() {
+                                                                    let _ = open_path_in_file_manager(
+                                                                        &f.path,
+                                                                    );
+                                                                }
+                                                            },
+                                                        );
+                                                    });
+                                                });
+                                            ui.add_space(4.0);
+                                        }
+                                    }
+
+                                    if let Some(ref action) = msg.proposed_action {
+                                        ui.add_space(10.0);
+                                        let is_irreversible = action.reversibility
+                                            == "irreversible"
+                                            || action.severity == "catastrophic";
+                                        let border = if is_irreversible {
+                                            theme::RED
+                                        } else {
+                                            theme::BORDER_SUBTLE
+                                        };
+                                        let bg = if is_irreversible {
+                                            Color32::from_rgb(38, 17, 21)
+                                        } else {
+                                            theme::BG_CARD
+                                        };
+
+                                        egui::Frame::new()
+                                            .fill(bg)
+                                            .stroke(Stroke::new(
+                                                if is_irreversible { 1.5_f32 } else { 1.0_f32 },
+                                                border,
+                                            ))
+                                            .corner_radius(CornerRadius::same(10))
+                                            .inner_margin(Margin::symmetric(14, 12))
+                                            .show(ui, |ui| {
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.label(
+                                                        RichText::new(&action.title)
+                                                            .strong()
+                                                            .size(13.5)
+                                                            .color(theme::TEXT_PRIMARY),
+                                                    );
+                                                    if is_irreversible {
+                                                        theme::badge(
+                                                            ui,
+                                                            "IRREVERSIBLE",
+                                                            theme::RED,
+                                                            theme::RED_SOFT,
+                                                        );
+                                                    } else {
+                                                        theme::badge(
+                                                            ui,
+                                                            "UNDOABLE",
+                                                            theme::GREEN,
+                                                            theme::GREEN_SOFT,
+                                                        );
+                                                    }
+                                                    if action.needs_admin {
+                                                        theme::badge(
+                                                            ui,
+                                                            "ADMIN",
+                                                            theme::AMBER,
+                                                            theme::AMBER_SOFT,
+                                                        );
+                                                    }
+                                                });
+
+                                                ui.add_space(6.0);
+                                                ui.label(
+                                                    RichText::new(&action.explanation)
+                                                        .size(13.0)
+                                                        .color(theme::TEXT_SECONDARY),
+                                                );
+
+                                                if !action.consequence_plain.trim().is_empty() {
+                                                    ui.add_space(6.0);
+                                                    ui.label(
+                                                        RichText::new(&action.consequence_plain)
+                                                            .size(12.5)
+                                                            .strong()
+                                                            .color(if is_irreversible {
+                                                                theme::RED
+                                                            } else {
+                                                                theme::TEXT_PRIMARY
+                                                            }),
+                                                    );
+                                                }
+
+                                                if self.config.technical_mode || is_irreversible {
+                                                    ui.add_space(6.0);
+                                                    egui::Frame::new()
+                                                        .fill(theme::BG_INPUT)
+                                                        .corner_radius(CornerRadius::same(6))
+                                                        .inner_margin(Margin::symmetric(10, 7))
+                                                        .show(ui, |ui| {
+                                                            ui.label(
+                                                                RichText::new(&action.command)
+                                                                    .monospace()
+                                                                    .size(11.5)
+                                                                    .color(theme::TEXT_PRIMARY),
+                                                            );
+                                                        });
+                                                } else {
+                                                    ui.add_space(4.0);
+                                                    egui::CollapsingHeader::new(
+                                                        RichText::new("Command")
+                                                            .size(11.5)
+                                                            .color(theme::TEXT_MUTED),
+                                                    )
+                                                    .id_salt(format!("cmd_prev_{}", idx))
+                                                    .show(ui, |ui| {
+                                                        egui::Frame::new()
+                                                            .fill(theme::BG_INPUT)
+                                                            .corner_radius(CornerRadius::same(6))
+                                                            .inner_margin(Margin::symmetric(10, 7))
+                                                            .show(ui, |ui| {
+                                                                ui.label(
+                                                                    RichText::new(&action.command)
+                                                                        .monospace()
+                                                                        .size(11.5)
+                                                                        .color(theme::TEXT_PRIMARY),
+                                                                );
+                                                            });
+                                                    });
+                                                }
+
+                                                ui.add_space(10.0);
+                                                match msg.action_status.as_deref() {
+                                                    Some("pending")
+                                                        if self.pending_action.is_some() =>
+                                                    {
+                                                        ui.horizontal(|ui| {
+                                                            let btn_label = if is_irreversible {
+                                                                "I Understand — Run Anyway"
+                                                            } else {
+                                                                "Run Fix"
+                                                            };
+                                                            let approve = egui::Button::new(
+                                                                RichText::new(btn_label)
+                                                                    .color(Color32::WHITE)
+                                                                    .strong(),
+                                                            )
+                                                            .fill(if is_irreversible {
+                                                                Color32::from_rgb(190, 45, 55)
+                                                            } else {
+                                                                theme::ACCENT
+                                                            });
+                                                            if ui.add(approve).clicked() {
+                                                                approve_clicked = true;
+                                                            }
+                                                            if ui.button("Cancel").clicked() {
+                                                                cancel_clicked = true;
+                                                            }
+                                                        });
+                                                    }
+                                                    Some("approved") => {
+                                                        theme::badge(
+                                                            ui,
+                                                            "Ran",
+                                                            theme::GREEN,
+                                                            theme::GREEN_SOFT,
+                                                        );
+                                                    }
+                                                    Some("cancelled") => {
+                                                        theme::badge(
+                                                            ui,
+                                                            "Cancelled",
+                                                            theme::TEXT_MUTED,
+                                                            theme::BG_SURFACE,
+                                                        );
+                                                    }
+                                                    _ => {}
+                                                }
+                                            });
+                                    }
+
+                                    if !msg.tool_traces.is_empty() {
+                                        ui.add_space(6.0);
+                                        egui::CollapsingHeader::new(
+                                            RichText::new(format!(
+                                                "{} terminal check{}",
+                                                msg.tool_traces.len(),
+                                                if msg.tool_traces.len() == 1 { "" } else { "s" }
+                                            ))
+                                            .size(11.5)
+                                            .color(theme::TEXT_MUTED),
+                                        )
+                                        .id_salt(format!("trace_{}", idx))
+                                        .default_open(self.config.technical_mode)
+                                        .show(ui, |ui| {
+                                            for t in &msg.tool_traces {
+                                                ui.label(
+                                                    RichText::new(&t.summary)
+                                                        .size(12.0)
+                                                        .color(theme::ACCENT),
+                                                );
+                                                if let Some(ref c) = t.command {
+                                                    ui.label(
+                                                        RichText::new(format!("$ {}", c))
+                                                            .monospace()
+                                                            .size(11.2)
+                                                            .color(theme::TEXT_PRIMARY),
+                                                    );
+                                                }
+                                                egui::Frame::new()
+                                                    .fill(theme::BG_SURFACE)
+                                                    .corner_radius(CornerRadius::same(6))
+                                                    .inner_margin(Margin::same(8))
+                                                    .show(ui, |ui| {
+                                                        ui.label(
+                                                            RichText::new(&t.raw_output)
+                                                                .monospace()
+                                                                .size(11.0)
+                                                                .color(theme::TEXT_SECONDARY),
+                                                        );
+                                                    });
+                                                ui.add_space(4.0);
+                                            }
+                                        });
+                                    }
+                                });
+                        }
+                    }
+
+                    if self.is_thinking {
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new(&self.thinking_label)
+                                    .size(12.5)
+                                    .color(theme::TEXT_MUTED),
+                            );
+                        });
+                    }
+                    ui.add_space(10.0);
+                }
+            });
+
+        if go_settings {
+            self.tab = ActiveTab::Settings;
+        }
         if approve_clicked {
             self.approve_pending_action(ctx);
         }
@@ -1315,30 +1225,21 @@ impl ItGaiApp {
     }
 
     fn render_logs_tab(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        // Sub-tab selector
         ui.horizontal(|ui| {
             for (sub, label) in [
-                (LogsSubTab::Commands, "Command Log"),
-                (LogsSubTab::Conversations, "Conversations"),
+                (LogsSubTab::Commands, "Commands"),
+                (LogsSubTab::Conversations, "Chats"),
                 (LogsSubTab::ShellHistory, "Your Terminal"),
             ] {
-                let selected = self.logs_subtab == sub;
-                let btn = egui::Button::new(
-                    RichText::new(label)
-                        .size(11.8)
-                        .strong()
-                        .color(if selected {
-                            theme::ACCENT
-                        } else {
-                            theme::TEXT_SECONDARY
-                        }),
+                if theme::header_pill(
+                    ui,
+                    label,
+                    self.logs_subtab == sub,
+                    theme::ACCENT,
+                    theme::ACCENT_SOFT,
                 )
-                .fill(if selected {
-                    theme::ACCENT_SOFT
-                } else {
-                    theme::BG_SURFACE
-                });
-                if ui.add(btn).clicked() {
+                .clicked()
+                {
                     self.logs_subtab = sub;
                     match sub {
                         LogsSubTab::Commands | LogsSubTab::Conversations => self.reload_logs(),
@@ -1347,7 +1248,7 @@ impl ItGaiApp {
                 }
             }
         });
-        ui.add_space(6.0);
+        ui.add_space(8.0);
 
         match self.logs_subtab {
             LogsSubTab::Commands => self.render_command_log_subtab(ctx, ui),
@@ -1357,19 +1258,18 @@ impl ItGaiApp {
     }
 
     fn render_command_log_subtab(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        // Cascade Undo confirmation warning banner when active
         if let Some(plan) = self.pending_undo_plan.clone() {
             let has_cascade = !plan.dependent_steps.is_empty();
             let has_irreversible = !plan.irreversible_warnings.is_empty();
 
             egui::Frame::new()
                 .fill(if has_cascade || has_irreversible {
-                    Color32::from_rgb(56, 26, 24)
+                    Color32::from_rgb(48, 22, 22)
                 } else {
-                    theme::BG_SURFACE
+                    theme::BG_CARD
                 })
                 .stroke(Stroke::new(
-                    1.6_f32,
+                    1.5_f32,
                     if has_cascade || has_irreversible {
                         theme::AMBER
                     } else {
@@ -1377,35 +1277,33 @@ impl ItGaiApp {
                     },
                 ))
                 .corner_radius(CornerRadius::same(10))
-                .inner_margin(egui::Margin::same(10))
+                .inner_margin(Margin::symmetric(14, 12))
                 .show(ui, |ui| {
                     ui.label(
                         RichText::new(if has_cascade {
                             format!(
-                                "Warning: {} newer change(s) happened after step #{}",
+                                "{} newer change(s) happened after step #{}",
                                 plan.dependent_steps.len(),
                                 plan.target.id
                             )
                         } else {
-                            format!("Confirm Undo of Step #{}: {}", plan.target.id, plan.target.title)
+                            format!("Undo #{}: {}", plan.target.id, plan.target.title)
                         })
                         .strong()
-                        .size(13.0)
+                        .size(13.5)
                         .color(if has_cascade {
                             theme::AMBER
                         } else {
                             theme::TEXT_PRIMARY
                         }),
                     );
-                    ui.add_space(4.0);
-
                     if has_cascade {
-                        ui.label(
-                            RichText::new("To keep your computer consistent, undoing this older step should also undo every newer active change below (in reverse order):")
-                                .size(11.8)
-                                .color(theme::TEXT_PRIMARY),
-                        );
                         ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("Undoing in reverse order:")
+                                .size(12.0)
+                                .color(theme::TEXT_SECONDARY),
+                        );
                         for dep in &plan.dependent_steps {
                             let tag = if dep.undo_command.trim().is_empty() {
                                 " [NO AUTO-UNDO]"
@@ -1413,63 +1311,41 @@ impl ItGaiApp {
                                 ""
                             };
                             ui.label(
-                                RichText::new(format!(
-                                    "  • #{} — {} ({}){}",
-                                    dep.id, dep.title, dep.created_at, tag
-                                ))
-                                .size(11.3)
-                                .color(if tag.is_empty() {
-                                    theme::TEXT_SECONDARY
-                                } else {
-                                    theme::RED
-                                }),
+                                RichText::new(format!("• #{} {}{}", dep.id, dep.title, tag))
+                                    .size(12.0)
+                                    .color(if tag.is_empty() {
+                                        theme::TEXT_PRIMARY
+                                    } else {
+                                        theme::RED
+                                    }),
                             );
                         }
                         ui.label(
-                            RichText::new(format!(
-                                "  • #{} — {} (target step)",
-                                plan.target.id, plan.target.title
-                            ))
-                            .size(11.3)
-                            .strong()
-                            .color(theme::TEXT_PRIMARY),
+                            RichText::new(format!("• #{} {}", plan.target.id, plan.target.title))
+                                .size(12.0)
+                                .strong(),
                         );
                     }
-
-                    if has_irreversible {
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new("One or more steps in this chain have no automatic undo command and cannot be reversed automatically.")
-                                .size(11.3)
-                                .strong()
-                                .color(theme::RED),
-                        );
-                    }
-
-                    ui.add_space(6.0);
+                    ui.add_space(8.0);
                     ui.horizontal_wrapped(|ui| {
                         let total = plan.dependent_steps.len() + 1;
-                        let primary_label = if has_cascade {
-                            format!("Undo All {} Steps (Safe Order)", total)
+                        let label = if has_cascade {
+                            format!("Undo All {} Steps", total)
                         } else {
-                            "Undo This Step".into()
+                            "Undo Step".into()
                         };
                         let primary = egui::Button::new(
-                            RichText::new(primary_label)
-                                .color(Color32::WHITE)
-                                .strong(),
+                            RichText::new(label).color(Color32::WHITE).strong(),
                         )
                         .fill(theme::ACCENT);
                         if ui.add_enabled(!has_irreversible, primary).clicked() {
                             self.run_undo_plan(ctx, true);
                         }
-
                         if has_cascade && !plan.target.undo_command.trim().is_empty() {
-                            if ui.button("Undo Only Target Step").clicked() {
+                            if ui.button("Undo Only This").clicked() {
                                 self.run_undo_plan(ctx, false);
                             }
                         }
-
                         if ui.button("Cancel").clicked() {
                             self.pending_undo_plan = None;
                         }
@@ -1479,21 +1355,26 @@ impl ItGaiApp {
         }
 
         ui.horizontal(|ui| {
-            let changed = ui
-                .add(
-                    TextEdit::singleline(&mut self.command_log_search)
-                        .hint_text("Filter commands, reasons, outputs…")
-                        .desired_width((ui.available_width() - 68.0).max(120.0)),
-                )
-                .changed();
-            if changed {
-                self.reload_logs();
-            }
-            if ui.small_button("Refresh").clicked() {
+            let w = (ui.available_width() - 74.0).max(120.0);
+            theme::input_frame().show(ui, |ui| {
+                ui.set_width(w - 24.0);
+                if ui
+                    .add(
+                        TextEdit::singleline(&mut self.command_log_search)
+                            .frame(false)
+                            .hint_text("Filter commands…")
+                            .desired_width(f32::INFINITY),
+                    )
+                    .changed()
+                {
+                    self.reload_logs();
+                }
+            });
+            if ui.button("Refresh").clicked() {
                 self.reload_logs();
             }
         });
-        ui.add_space(6.0);
+        ui.add_space(8.0);
 
         let mut undo_clicked_id: Option<i64> = None;
 
@@ -1502,13 +1383,12 @@ impl ItGaiApp {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 if self.command_logs.is_empty() {
-                    theme::card_frame(theme::BG_SURFACE).show(ui, |ui| {
-                        ui.label(
-                            RichText::new("No commands logged yet. Every read-only check, fix, and undo that IT gAI runs will be permanently logged here with timestamps and reasons.")
-                                .size(12.0)
-                                .color(theme::TEXT_SECONDARY),
-                        );
-                    });
+                    ui.add_space(20.0);
+                    ui.label(
+                        RichText::new("No commands logged yet.")
+                            .size(13.0)
+                            .color(theme::TEXT_MUTED),
+                    );
                 } else {
                     for entry in &self.command_logs {
                         theme::card_frame(theme::BG_CARD).show(ui, |ui| {
@@ -1517,13 +1397,13 @@ impl ItGaiApp {
                                 ui.label(
                                     RichText::new(format!("#{}", entry.id))
                                         .strong()
-                                        .size(11.5)
-                                        .color(theme::TEXT_SECONDARY),
+                                        .size(12.0)
+                                        .color(theme::TEXT_MUTED),
                                 );
                                 let (k_label, k_fg, k_bg) = match entry.kind.as_str() {
                                     "action" => ("FIX", theme::AMBER, theme::AMBER_SOFT),
                                     "undo" => ("UNDO", theme::ACCENT, theme::ACCENT_SOFT),
-                                    _ => ("READ-ONLY", theme::GREEN, theme::GREEN_SOFT),
+                                    _ => ("READ", theme::GREEN, theme::GREEN_SOFT),
                                 };
                                 theme::badge(ui, k_label, k_fg, k_bg);
 
@@ -1532,28 +1412,22 @@ impl ItGaiApp {
                                         "undone" => theme::badge(
                                             ui,
                                             "UNDONE",
-                                            theme::TEXT_SECONDARY,
+                                            theme::TEXT_MUTED,
                                             theme::BG_SURFACE,
                                         ),
                                         "failed" => {
                                             theme::badge(ui, "FAILED", theme::RED, theme::RED_SOFT)
                                         }
-                                        _ => theme::badge(
-                                            ui,
-                                            "ACTIVE",
-                                            theme::GREEN,
-                                            theme::GREEN_SOFT,
-                                        ),
+                                        _ => {}
                                     }
                                 }
 
                                 ui.label(
                                     RichText::new(&entry.created_at)
-                                        .size(10.5)
-                                        .color(theme::TEXT_SECONDARY),
+                                        .size(11.0)
+                                        .color(theme::TEXT_MUTED),
                                 );
 
-                                // Any-step Undo button for any active fix!
                                 if entry.kind == "action" && entry.status == "active" {
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
@@ -1561,15 +1435,20 @@ impl ItGaiApp {
                                             let can_undo =
                                                 entry.reversibility != "irreversible"
                                                     && !entry.undo_command.trim().is_empty();
-                                            let btn = egui::Button::new(
-                                                RichText::new(if can_undo {
-                                                    "Undo"
-                                                } else {
-                                                    "Irreversible"
-                                                })
-                                                .size(11.0),
-                                            );
-                                            if ui.add_enabled(can_undo, btn).clicked() {
+                                            if ui
+                                                .add_enabled(
+                                                    can_undo,
+                                                    egui::Button::new(
+                                                        RichText::new(if can_undo {
+                                                            "Undo"
+                                                        } else {
+                                                            "Irreversible"
+                                                        })
+                                                        .size(11.5),
+                                                    ),
+                                                )
+                                                .clicked()
+                                            {
                                                 undo_clicked_id = Some(entry.id);
                                             }
                                         },
@@ -1577,48 +1456,41 @@ impl ItGaiApp {
                                 }
                             });
 
-                            ui.add_space(3.0);
+                            ui.add_space(4.0);
                             ui.label(
                                 RichText::new(&entry.reason)
-                                    .size(12.0)
+                                    .size(13.0)
                                     .color(theme::TEXT_PRIMARY),
                             );
                             ui.label(
                                 RichText::new(format!("$ {}", entry.command))
                                     .monospace()
-                                    .size(10.8)
+                                    .size(11.5)
                                     .color(theme::ACCENT),
                             );
-                            if let Some(ref ts) = entry.undone_at {
-                                ui.label(
-                                    RichText::new(format!("Undone at {}", ts))
-                                        .size(10.5)
-                                        .color(theme::TEXT_SECONDARY),
-                                );
-                            }
 
                             egui::CollapsingHeader::new(
                                 RichText::new(format!("Output (exit {})", entry.exit_code))
-                                    .size(10.8)
-                                    .color(theme::TEXT_SECONDARY),
+                                    .size(11.5)
+                                    .color(theme::TEXT_MUTED),
                             )
                             .id_salt(format!("log_out_{}", entry.id))
                             .show(ui, |ui| {
                                 egui::Frame::new()
                                     .fill(theme::BG_INPUT)
                                     .corner_radius(CornerRadius::same(6))
-                                    .inner_margin(egui::Margin::same(6))
+                                    .inner_margin(Margin::same(8))
                                     .show(ui, |ui| {
                                         ui.label(
                                             RichText::new(&entry.output)
                                                 .monospace()
-                                                .size(10.3)
+                                                .size(11.0)
                                                 .color(theme::TEXT_SECONDARY),
                                         );
                                     });
                             });
                         });
-                        ui.add_space(4.0);
+                        ui.add_space(6.0);
                     }
                 }
             });
@@ -1637,13 +1509,12 @@ impl ItGaiApp {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 if self.conversations.is_empty() {
-                    theme::card_frame(theme::BG_SURFACE).show(ui, |ui| {
-                        ui.label(
-                            RichText::new("Your past conversations with IT gAI will appear here automatically.")
-                                .size(12.0)
-                                .color(theme::TEXT_SECONDARY),
-                        );
-                    });
+                    ui.add_space(20.0);
+                    ui.label(
+                        RichText::new("No saved conversations yet.")
+                            .size(13.0)
+                            .color(theme::TEXT_MUTED),
+                    );
                 } else {
                     for c in &self.conversations {
                         theme::card_frame(theme::BG_CARD).show(ui, |ui| {
@@ -1653,18 +1524,18 @@ impl ItGaiApp {
                                     ui.label(
                                         RichText::new(&c.title)
                                             .strong()
-                                            .size(12.8)
+                                            .size(13.5)
                                             .color(theme::TEXT_PRIMARY),
                                     );
                                     ui.label(
                                         RichText::new(format!(
-                                            "{} · {} message{}",
+                                            "{} · {} msg{}",
                                             c.updated_at,
                                             c.message_count,
                                             if c.message_count == 1 { "" } else { "s" }
                                         ))
-                                        .size(11.0)
-                                        .color(theme::TEXT_SECONDARY),
+                                        .size(11.5)
+                                        .color(theme::TEXT_MUTED),
                                     );
                                 });
                                 ui.with_layout(
@@ -1673,14 +1544,14 @@ impl ItGaiApp {
                                         if ui.small_button("Delete").clicked() {
                                             delete_id = Some(c.id);
                                         }
-                                        if ui.small_button("Open").clicked() {
+                                        if ui.button("Open").clicked() {
                                             open_id = Some(c.id);
                                         }
                                     },
                                 );
                             });
                         });
-                        ui.add_space(4.0);
+                        ui.add_space(6.0);
                     }
                 }
             });
@@ -1700,33 +1571,45 @@ impl ItGaiApp {
 
     fn render_shell_history_subtab(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Past:").size(11.5).color(theme::TEXT_SECONDARY));
             for (days, label) in [(1, "1d"), (3, "3d"), (7, "7d"), (30, "30d"), (0, "All")] {
-                let selected = self.config.shell_history_days == days;
-                if ui.selectable_label(selected, label).clicked() {
+                if theme::header_pill(
+                    ui,
+                    label,
+                    self.config.shell_history_days == days,
+                    theme::ACCENT,
+                    theme::ACCENT_SOFT,
+                )
+                .clicked()
+                {
                     self.config.shell_history_days = days;
                     let _ = self.config.save();
                     self.reload_shell_history();
                 }
             }
-            if ui.small_button("Refresh").clicked() {
-                self.reload_shell_history();
-            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("Refresh").clicked() {
+                    self.reload_shell_history();
+                }
+            });
         });
 
+        ui.add_space(4.0);
         ui.label(
             RichText::new(&self.shell_history.note)
-                .size(11.0)
-                .color(theme::TEXT_SECONDARY),
+                .size(11.5)
+                .color(theme::TEXT_MUTED),
         );
 
-        ui.add_space(4.0);
-        ui.add(
-            TextEdit::singleline(&mut self.shell_search)
-                .hint_text("Search your past terminal commands…")
-                .desired_width(f32::INFINITY),
-        );
         ui.add_space(6.0);
+        theme::input_frame().show(ui, |ui| {
+            ui.add(
+                TextEdit::singleline(&mut self.shell_search)
+                    .frame(false)
+                    .hint_text("Search your terminal history…")
+                    .desired_width(f32::INFINITY),
+            );
+        });
+        ui.add_space(8.0);
 
         let filter = self.shell_search.trim().to_lowercase();
         ScrollArea::vertical()
@@ -1741,9 +1624,8 @@ impl ItGaiApp {
                     shown += 1;
                     egui::Frame::new()
                         .fill(theme::BG_CARD)
-                        .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-                        .corner_radius(CornerRadius::same(7))
-                        .inner_margin(egui::Margin::symmetric(8, 5))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(10, 7))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
@@ -1755,30 +1637,29 @@ impl ItGaiApp {
                                 );
                                 ui.label(
                                     RichText::new(&entry.display_time)
-                                        .size(10.5)
-                                        .color(theme::TEXT_SECONDARY),
+                                        .size(11.0)
+                                        .color(theme::TEXT_MUTED),
                                 );
                             });
+                            ui.add_space(2.0);
                             ui.label(
                                 RichText::new(&entry.command)
                                     .monospace()
-                                    .size(11.2)
+                                    .size(12.0)
                                     .color(theme::TEXT_PRIMARY),
                             );
                         });
-                    ui.add_space(3.0);
+                    ui.add_space(4.0);
                     if shown >= 150 {
                         break;
                     }
                 }
                 if shown == 0 {
-                    theme::card_frame(theme::BG_SURFACE).show(ui, |ui| {
-                        ui.label(
-                            RichText::new("No matching terminal commands found.")
-                                .size(12.0)
-                                .color(theme::TEXT_SECONDARY),
-                        );
-                    });
+                    ui.label(
+                        RichText::new("No matching commands.")
+                            .size(12.5)
+                            .color(theme::TEXT_MUTED),
+                    );
                 }
             });
     }
@@ -1788,84 +1669,51 @@ impl ItGaiApp {
             ui.set_width(ui.available_width());
 
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Machine Memory Ledger")
-                        .size(14.5)
-                        .strong()
-                        .color(theme::TEXT_PRIMARY),
-                );
+                ui.label(RichText::new("Machine Memory").size(15.0).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .small_button("Open memory.md")
-                        .on_hover_text("Open human-readable memory file folder")
-                        .clicked()
-                    {
+                    if ui.button("memory.md").clicked() {
                         let p = self.memory_store.markdown_path().to_string_lossy().to_string();
                         let _ = open_path_in_file_manager(&p);
                     }
                     if ui
-                        .small_button(if self.show_add_memory {
-                            "Close Form"
-                        } else {
-                            "+ Add Note"
-                        })
+                        .button(if self.show_add_memory { "Close" } else { "+ Add" })
                         .clicked()
                     {
                         self.show_add_memory = !self.show_add_memory;
                     }
                 });
             });
-
-            ui.label(
-                RichText::new("Every fix, setting, and workaround saved here is automatically checked on every single ask so IT gAI never forgets what you set up last night.")
-                    .size(11.5)
-                    .color(theme::TEXT_SECONDARY),
-            );
-            ui.add_space(6.0);
+            ui.add_space(8.0);
 
             if self.show_add_memory {
                 theme::card_frame(theme::BG_SURFACE).show(ui, |ui| {
-                    ui.label(RichText::new("Add a fix, setting, or device quirk").strong());
-                    ui.add(
-                        TextEdit::singleline(&mut self.new_mem_title)
-                            .hint_text("Title (e.g. USB mic muted after sleep)")
-                            .desired_width(f32::INFINITY),
-                    );
+                    for (hint, field) in [
+                        ("Title (e.g. Mic muted after sleep)", &mut self.new_mem_title),
+                        ("Symptom", &mut self.new_mem_symptom),
+                        ("Root cause", &mut self.new_mem_root_cause),
+                        ("Fix applied", &mut self.new_mem_solution),
+                        ("How to undo", &mut self.new_mem_revert),
+                        ("Tags", &mut self.new_mem_tags),
+                    ] {
+                        theme::input_frame().show(ui, |ui| {
+                            ui.add(
+                                TextEdit::singleline(field)
+                                    .frame(false)
+                                    .hint_text(hint)
+                                    .desired_width(f32::INFINITY),
+                            );
+                        });
+                        ui.add_space(4.0);
+                    }
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Type:").size(12.0).color(theme::TEXT_SECONDARY));
                         for cat in ["fix", "workaround", "setting", "quirk", "note"] {
                             ui.selectable_value(&mut self.new_mem_category, cat.to_string(), cat);
                         }
                     });
-                    ui.add(
-                        TextEdit::singleline(&mut self.new_mem_symptom)
-                            .hint_text("Symptom (optional)")
-                            .desired_width(f32::INFINITY),
-                    );
-                    ui.add(
-                        TextEdit::singleline(&mut self.new_mem_root_cause)
-                            .hint_text("Root cause (optional)")
-                            .desired_width(f32::INFINITY),
-                    );
-                    ui.add(
-                        TextEdit::multiline(&mut self.new_mem_solution)
-                            .hint_text("Exact fix / setting applied")
-                            .desired_rows(2)
-                            .desired_width(f32::INFINITY),
-                    );
-                    ui.add(
-                        TextEdit::singleline(&mut self.new_mem_revert)
-                            .hint_text("How to undo (optional)")
-                            .desired_width(f32::INFINITY),
-                    );
-                    ui.add(
-                        TextEdit::singleline(&mut self.new_mem_tags)
-                            .hint_text("Tags (e.g. audio, wifi, bluefin)")
-                            .desired_width(f32::INFINITY),
-                    );
-                    if ui.button("Save to Machine Memory").clicked()
-                        && !self.new_mem_title.trim().is_empty()
-                    {
+                    ui.add_space(6.0);
+                    let save = egui::Button::new(RichText::new("Save").color(Color32::WHITE).strong())
+                        .fill(theme::ACCENT);
+                    if ui.add(save).clicked() && !self.new_mem_title.trim().is_empty() {
                         let entry = NewMemoryEntry {
                             category: self.new_mem_category.clone(),
                             title: std::mem::take(&mut self.new_mem_title),
@@ -1878,46 +1726,41 @@ impl ItGaiApp {
                         if self.memory_store.add(entry).is_ok() {
                             self.show_add_memory = false;
                             self.reload_memories();
-                            self.toast = Some("Memory entry saved.".into());
+                            self.toast = Some("Saved".into());
                         }
                     }
                 });
-                ui.add_space(6.0);
+                ui.add_space(8.0);
             }
 
-            let search_changed = ui
-                .add(
-                    TextEdit::singleline(&mut self.memory_search)
-                        .hint_text("Search past fixes & workarounds…")
-                        .desired_width(f32::INFINITY),
-                )
-                .changed();
-            if search_changed {
-                self.reload_memories();
-            }
-
-            ui.add_space(6.0);
+            theme::input_frame().show(ui, |ui| {
+                if ui
+                    .add(
+                        TextEdit::singleline(&mut self.memory_search)
+                            .frame(false)
+                            .hint_text("Search saved fixes…")
+                            .desired_width(f32::INFINITY),
+                    )
+                    .changed()
+                {
+                    self.reload_memories();
+                }
+            });
+            ui.add_space(8.0);
 
             if self.memories.is_empty() {
-                theme::card_frame(theme::BG_SURFACE).show(ui, |ui| {
-                    ui.label(
-                        RichText::new("No memories saved yet. Whenever IT gAI fixes a snag — or you click '+ Add Note' — it will live here permanently.")
-                            .size(12.0)
-                            .color(theme::TEXT_SECONDARY),
-                    );
-                });
+                ui.label(
+                    RichText::new("No saved fixes yet.")
+                        .size(13.0)
+                        .color(theme::TEXT_MUTED),
+                );
             } else {
                 let mut delete_id: Option<i64> = None;
                 for m in &self.memories {
                     theme::card_frame(theme::BG_CARD).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(&m.title)
-                                    .strong()
-                                    .size(13.0)
-                                    .color(theme::TEXT_PRIMARY),
-                            );
+                            ui.label(RichText::new(&m.title).strong().size(13.5));
                             theme::badge(ui, &m.category, theme::ACCENT, theme::ACCENT_SOFT);
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -1925,44 +1768,26 @@ impl ItGaiApp {
                                     if ui.small_button("Delete").clicked() {
                                         delete_id = Some(m.id);
                                     }
-                                    ui.label(
-                                        RichText::new(&m.created_at)
-                                            .size(10.5)
-                                            .color(theme::TEXT_SECONDARY),
-                                    );
                                 },
                             );
                         });
-                        if !m.symptom.is_empty() {
-                            ui.label(
-                                RichText::new(format!("Symptom: {}", m.symptom))
-                                    .size(11.5)
-                                    .color(theme::TEXT_SECONDARY),
-                            );
-                        }
-                        if !m.root_cause.is_empty() {
-                            ui.label(
-                                RichText::new(format!("Cause: {}", m.root_cause))
-                                    .size(11.5)
-                                    .color(theme::TEXT_SECONDARY),
-                            );
-                        }
                         if !m.solution.is_empty() {
+                            ui.add_space(3.0);
                             ui.label(
-                                RichText::new(format!("Fix: {}", m.solution))
-                                    .size(12.0)
-                                    .color(theme::TEXT_PRIMARY),
+                                RichText::new(&m.solution)
+                                    .size(12.5)
+                                    .color(theme::TEXT_SECONDARY),
                             );
                         }
                         if !m.revert_hint.is_empty() {
                             ui.label(
                                 RichText::new(format!("Undo: {}", m.revert_hint))
-                                    .size(11.0)
+                                    .size(11.5)
                                     .color(theme::AMBER),
                             );
                         }
                     });
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
                 }
                 if let Some(id) = delete_id {
                     let _ = self.memory_store.delete(id);
@@ -1970,32 +1795,21 @@ impl ItGaiApp {
                 }
             }
 
-            ui.add_space(12.0);
-            ui.separator();
-            ui.add_space(6.0);
-
-            ui.label(
-                RichText::new("Team / Personal IT Cheat Sheet")
-                    .size(13.5)
-                    .strong()
-                    .color(theme::TEXT_PRIMARY),
-            );
-            ui.label(
-                RichText::new("Plain-text notes about your setup or team tools (VPN, printers, quirks). Always included in IT gAI's context.")
-                    .size(11.5)
-                    .color(theme::TEXT_SECONDARY),
-            );
+            ui.add_space(16.0);
+            ui.label(RichText::new("Cheat Sheet").size(14.5).strong());
             ui.add_space(4.0);
-            ui.add(
-                TextEdit::multiline(&mut self.config.team_cheat_sheet)
-                    .hint_text("Example:\n- VPN: Tailscale\n- Office printer: HP-Floor2\n- Dev container: distrobox 'dev'")
-                    .desired_rows(4)
-                    .desired_width(f32::INFINITY),
-            );
-            if ui.button("Save Cheat Sheet").clicked() {
-                if self.config.save().is_ok() {
-                    self.toast = Some("Cheat sheet saved.".into());
-                }
+            theme::input_frame().show(ui, |ui| {
+                ui.add(
+                    TextEdit::multiline(&mut self.config.team_cheat_sheet)
+                        .frame(false)
+                        .hint_text("VPN, printer, custom setups…")
+                        .desired_rows(3)
+                        .desired_width(f32::INFINITY),
+                );
+            });
+            ui.add_space(6.0);
+            if ui.button("Save Cheat Sheet").clicked() && self.config.save().is_ok() {
+                self.toast = Some("Saved".into());
             }
         });
     }
@@ -2005,14 +1819,9 @@ impl ItGaiApp {
             ui.set_width(ui.available_width());
 
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Living Machine Profile")
-                        .size(14.5)
-                        .strong()
-                        .color(theme::TEXT_PRIMARY),
-                );
+                ui.label(RichText::new("My PC").size(15.0).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Refresh").clicked() {
+                    if ui.button("Refresh").clicked() {
                         let tx = self.tx.clone();
                         let repaint_ctx = ctx.clone();
                         thread::spawn(move || {
@@ -2024,105 +1833,90 @@ impl ItGaiApp {
                     }
                 });
             });
-            ui.label(
-                RichText::new("Context automatically injected into IT gAI before every question — so you never paste specs again.")
-                    .size(11.5)
-                    .color(theme::TEXT_SECONDARY),
-            );
-            ui.add_space(6.0);
+            ui.add_space(8.0);
 
             theme::card_frame(theme::BG_CARD).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Operating System").strong().size(13.0));
+                    ui.label(
+                        RichText::new(format!("{} {}", self.profile.os_name, self.profile.os_version))
+                            .strong()
+                            .size(13.5),
+                    );
                     if self.profile.is_immutable_os {
-                        theme::badge(ui, "IMMUTABLE OS", theme::GREEN, theme::GREEN_SOFT);
+                        theme::badge(ui, "IMMUTABLE", theme::GREEN, theme::GREEN_SOFT);
                     }
                 });
+                ui.add_space(3.0);
                 ui.label(
                     RichText::new(format!(
-                        "{} {}",
-                        self.profile.os_name, self.profile.os_version
+                        "Kernel {} · {} · {}",
+                        self.profile.kernel, self.profile.desktop_env, self.profile.display_server
+                    ))
+                    .size(12.0)
+                    .color(theme::TEXT_SECONDARY),
+                );
+            });
+            ui.add_space(8.0);
+
+            theme::card_frame(theme::BG_CARD).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("Hardware & Live Health").strong().size(13.5));
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!(
+                        "CPU: {} ({} cores) · {:.0}%",
+                        self.profile.cpu_brand, self.profile.cpu_cores, self.pulse.cpu_pct
                     ))
                     .size(12.5),
                 );
                 ui.label(
                     RichText::new(format!(
-                        "Kernel {} · {} · {} ({})",
-                        self.profile.kernel,
-                        self.profile.arch,
-                        self.profile.desktop_env,
-                        self.profile.display_server
-                    ))
-                    .size(11.5)
-                    .color(theme::TEXT_SECONDARY),
-                );
-                if self.profile.is_immutable_os {
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(&self.profile.immutable_notes)
-                            .size(11.0)
-                            .color(theme::GREEN),
-                    );
-                }
-            });
-            ui.add_space(6.0);
-
-            theme::card_frame(theme::BG_CARD).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(RichText::new("Hardware & Live Health").strong().size(13.0));
-                ui.label(
-                    RichText::new(format!(
-                        "CPU: {} ({} cores) — {:.0}% active",
-                        self.profile.cpu_brand, self.profile.cpu_cores, self.pulse.cpu_pct
-                    ))
-                    .size(12.0),
-                );
-                ui.label(
-                    RichText::new(format!(
-                        "RAM: {:.1} GB / {:.1} GB ({:.0}% used)",
+                        "RAM: {:.1} / {:.1} GB ({:.0}%)",
                         self.pulse.ram_used_gb, self.profile.total_ram_gb, self.pulse.ram_pct
                     ))
-                    .size(12.0),
+                    .size(12.5),
                 );
-                if !self.profile.gpus.is_empty() {
-                    ui.label(
-                        RichText::new(format!("GPU: {}", self.profile.gpus.join(" · ")))
-                            .size(11.5)
-                            .color(theme::TEXT_SECONDARY),
-                    );
-                }
                 ui.label(
-                    RichText::new(format!("GPU live: {}", self.pulse.gpu_summary))
-                        .size(12.0)
+                    RichText::new(format!("GPU: {}", self.pulse.gpu_summary))
+                        .size(12.5)
                         .color(theme::ACCENT),
                 );
-                ui.label(RichText::new(format!("Audio: {}", self.profile.audio_stack)).size(12.0));
                 ui.label(
-                    RichText::new(format!("Network: {}", self.profile.network_stack)).size(12.0),
+                    RichText::new(format!(
+                        "Audio: {}  ·  Net: {}",
+                        self.profile.audio_stack, self.profile.network_stack
+                    ))
+                    .size(12.0)
+                    .color(theme::TEXT_SECONDARY),
                 );
             });
-            ui.add_space(6.0);
+            ui.add_space(8.0);
 
             if !self.profile.disks.is_empty() {
                 theme::card_frame(theme::BG_CARD).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(RichText::new("Storage").strong().size(13.0));
+                    ui.label(RichText::new("Storage").strong().size(13.5));
                     for d in &self.profile.disks {
-                        ui.add_space(3.0);
+                        ui.add_space(5.0);
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(&d.mount).strong().size(12.0));
-                            ui.label(
-                                RichText::new(format!(
-                                    "{:.1} GB free / {:.1} GB ({:.0}%)",
-                                    d.free_gb, d.total_gb, d.used_pct
-                                ))
-                                .size(11.5)
-                                .color(theme::TEXT_SECONDARY),
+                            ui.label(RichText::new(&d.mount).strong().size(12.5));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{:.0} GB free / {:.0} GB",
+                                            d.free_gb, d.total_gb
+                                        ))
+                                        .size(11.5)
+                                        .color(theme::TEXT_SECONDARY),
+                                    );
+                                },
                             );
                         });
                         let bar = egui::ProgressBar::new((d.used_pct / 100.0).clamp(0.0, 1.0))
-                            .desired_height(6.0)
+                            .desired_height(5.0)
                             .fill(if d.used_pct > 85.0 {
                                 theme::RED
                             } else if d.used_pct > 70.0 {
@@ -2133,20 +1927,16 @@ impl ItGaiApp {
                         ui.add(bar);
                     }
                 });
-                ui.add_space(6.0);
+                ui.add_space(8.0);
             }
 
             theme::card_frame(theme::BG_CARD).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(
-                    RichText::new("Detected Package Managers & Tools")
-                        .strong()
-                        .size(13.0),
-                );
-                ui.add_space(4.0);
+                ui.label(RichText::new("Installed Tools").strong().size(13.5));
+                ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     for pm in &self.profile.package_managers {
-                        theme::badge(ui, pm, theme::TEXT_PRIMARY, theme::BG_SURFACE);
+                        theme::badge(ui, pm, theme::TEXT_SECONDARY, theme::BG_SURFACE);
                     }
                 });
             });
@@ -2161,57 +1951,62 @@ impl ItGaiApp {
 
                 theme::card_frame(theme::BG_CARD).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(RichText::new("Claude Connection (BYOK)").strong().size(13.5));
-                    ui.label(
-                        RichText::new("Paste an Anthropic API key (sk-ant-...) to let Claude type read-only diagnostic commands directly in your terminal, reason deeply, and explain fixes cleanly. Stored locally only.")
-                            .size(11.5)
-                            .color(theme::TEXT_SECONDARY),
-                    );
+                    ui.label(RichText::new("Claude API Key").strong().size(13.5));
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        let w = (ui.available_width() - 62.0).max(120.0);
-                        ui.add_sized(
-                            [w, 28.0],
-                            TextEdit::singleline(&mut self.config.anthropic_api_key)
-                                .password(!self.show_api_key)
-                                .hint_text("sk-ant-api03-..."),
-                        );
+                        let w = (ui.available_width() - 68.0).max(120.0);
+                        theme::input_frame().show(ui, |ui| {
+                            ui.set_width(w - 24.0);
+                            ui.add(
+                                TextEdit::singleline(&mut self.config.anthropic_api_key)
+                                    .frame(false)
+                                    .password(!self.show_api_key)
+                                    .hint_text("sk-ant-api03-…")
+                                    .desired_width(f32::INFINITY),
+                            );
+                        });
                         if ui
-                            .small_button(if self.show_api_key { "Hide" } else { "Show" })
+                            .button(if self.show_api_key { "Hide" } else { "Show" })
                             .clicked()
                         {
                             self.show_api_key = !self.show_api_key;
                         }
                     });
-                    ui.add_space(6.0);
-                    ui.label(RichText::new("Model Routing").strong().size(12.0));
+                    ui.add_space(8.0);
                     for mode in [ModelMode::Auto, ModelMode::Fast, ModelMode::Deep] {
                         ui.radio_value(&mut self.config.model_mode, mode, mode.label());
                     }
-                    ui.add_space(6.0);
-                    let save_btn = egui::Button::new(
-                        RichText::new("Save Settings").color(Color32::WHITE).strong(),
+                    ui.add_space(8.0);
+                    let save = egui::Button::new(
+                        RichText::new("Save").color(Color32::WHITE).strong(),
                     )
                     .fill(theme::ACCENT);
-                    if ui.add(save_btn).clicked() {
+                    if ui.add(save).clicked() {
                         match self.config.save() {
-                            Ok(()) => self.toast = Some("Settings saved.".into()),
-                            Err(e) => self.toast = Some(format!("Save error: {}", e)),
+                            Ok(()) => self.toast = Some("Saved".into()),
+                            Err(e) => self.toast = Some(e.to_string()),
                         }
                     }
                 });
 
-                ui.add_space(8.0);
+                ui.add_space(10.0);
 
                 theme::card_frame(theme::BG_CARD).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(RichText::new("Reasoning, Language & Safety").strong().size(13.5));
+                    ui.label(RichText::new("Behavior").strong().size(13.5));
+                    ui.add_space(6.0);
 
                     if ui
                         .checkbox(
-                            &mut self.config.technical_mode,
-                            "Use Technical language as default (otherwise Plain English)",
+                            &mut self.config.auto_run_reversible,
+                            "Auto-run fixes except irreversible / severe actions",
                         )
+                        .changed()
+                    {
+                        let _ = self.config.save();
+                    }
+                    if ui
+                        .checkbox(&mut self.config.technical_mode, "Technical language by default")
                         .changed()
                     {
                         let _ = self.config.save();
@@ -2219,16 +2014,7 @@ impl ItGaiApp {
                     if ui
                         .checkbox(
                             &mut self.config.extended_thinking,
-                            "Deep reasoning before concluding (Claude Extended Thinking)",
-                        )
-                        .changed()
-                    {
-                        let _ = self.config.save();
-                    }
-                    if ui
-                        .checkbox(
-                            &mut self.config.auto_run_reversible,
-                            "Auto-run all fixes except severe / irreversible commands (every run is logged & undoable)",
+                            "Deep reasoning before answering",
                         )
                         .changed()
                     {
@@ -2237,17 +2023,14 @@ impl ItGaiApp {
                     if ui
                         .checkbox(
                             &mut self.config.redaction_enabled,
-                            "Auto-redact API keys, tokens & passwords before sending to Claude",
+                            "Scrub API keys & passwords automatically",
                         )
                         .changed()
                     {
                         let _ = self.config.save();
                     }
                     if ui
-                        .checkbox(
-                            &mut self.config.always_on_top,
-                            "Keep widget pinned above other windows",
-                        )
+                        .checkbox(&mut self.config.always_on_top, "Keep window on top")
                         .changed()
                     {
                         let level = if self.config.always_on_top {
@@ -2260,39 +2043,27 @@ impl ItGaiApp {
                     }
                 });
 
-                ui.add_space(8.0);
-
                 #[cfg(target_os = "linux")]
-                theme::card_frame(theme::BG_CARD).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(RichText::new("Desktop Integration").strong().size(13.5));
-                    ui.label(
-                        RichText::new("Add IT gAI to your Linux application menu so you can launch it anytime with the Super key.")
-                            .size(11.5)
-                            .color(theme::TEXT_SECONDARY),
-                    );
-                    ui.add_space(4.0);
-                    if ui.button("Install Desktop App Shortcut").clicked() {
-                        match install_linux_desktop_entry() {
-                            Ok(path) => {
-                                self.toast = Some(format!("Installed launcher: {}", path));
-                            }
-                            Err(e) => {
-                                self.toast = Some(format!("Shortcut error: {}", e));
-                            }
-                        }
-                    }
-                });
-
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new(format!(
-                        "Data & Logs folder: {}",
-                        AppConfig::data_dir().display()
-                    ))
-                    .size(10.5)
-                    .color(theme::TEXT_SECONDARY),
-                );
+                {
+                    ui.add_space(10.0);
+                    theme::card_frame(theme::BG_CARD).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("App Menu Shortcut").strong().size(13.5));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.button("Install").clicked() {
+                                        match install_linux_desktop_entry() {
+                                            Ok(_) => self.toast = Some("Shortcut installed".into()),
+                                            Err(e) => self.toast = Some(e.to_string()),
+                                        }
+                                    }
+                                },
+                            );
+                        });
+                    });
+                }
             });
     }
 }
@@ -2310,18 +2081,32 @@ impl eframe::App for ItGaiApp {
             .frame(
                 egui::Frame::new()
                     .fill(theme::BG_SURFACE)
-                    .inner_margin(egui::Margin::symmetric(12, 10))
+                    .inner_margin(Margin::symmetric(16, 12))
                     .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE)),
             )
             .show(ctx, |ui| {
                 self.render_header(ctx, ui);
             });
 
+        // Pin the composer cleanly to the bottom of the window on the Ask tab!
+        if self.tab == ActiveTab::Ask {
+            egui::TopBottomPanel::bottom("composer_panel")
+                .frame(
+                    egui::Frame::new()
+                        .fill(theme::BG_SURFACE)
+                        .inner_margin(Margin::symmetric(16, 12))
+                        .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE)),
+                )
+                .show(ctx, |ui| {
+                    self.render_composer(ctx, ui);
+                });
+        }
+
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
                     .fill(theme::BG_CANVAS)
-                    .inner_margin(egui::Margin::symmetric(12, 10)),
+                    .inner_margin(Margin::symmetric(16, 12)),
             )
             .show(ctx, |ui| match self.tab {
                 ActiveTab::Ask => self.render_ask_tab(ctx, ui),
@@ -2343,7 +2128,7 @@ fn render_formatted_text(ui: &mut egui::Ui, text: &str) {
             let cleaned = buf.replace("**", "");
             ui.label(
                 RichText::new(cleaned.trim())
-                    .size(12.5)
+                    .size(13.5)
                     .color(theme::TEXT_PRIMARY),
             );
         }
@@ -2353,16 +2138,16 @@ fn render_formatted_text(ui: &mut egui::Ui, text: &str) {
     let flush_code = |ui: &mut egui::Ui, buf: &mut String| {
         if !buf.trim().is_empty() {
             egui::Frame::new()
-                .fill(theme::BG_INPUT)
+                .fill(theme::BG_SURFACE)
                 .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(egui::Margin::same(7))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(10, 8))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.label(
                         RichText::new(buf.trim_end())
                             .monospace()
-                            .size(11.0)
+                            .size(12.0)
                             .color(theme::TEXT_PRIMARY),
                     );
                 });

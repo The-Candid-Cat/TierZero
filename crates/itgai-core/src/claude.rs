@@ -740,14 +740,11 @@ impl ClaudeEngine {
                 "User asked about recent crashes or errors; checking OS error logs and failed services.",
             );
             let lines = out.lines().filter(|l| !l.trim().is_empty()).count();
-            if config.technical_mode {
-                format!(
-                    "Ran read-only `journalctl -p err..emerg` + `systemctl --failed` ({} lines logged to Command Log). Inspect the drawer below or connect Claude in Settings for automated root-cause triage.",
-                    lines
-                )
+            if lines == 0 {
+                "No crash logs or failed services in the last 4 hours.".into()
             } else {
                 format!(
-                    "I just checked your computer's crash logs and background services from the last 4 hours (and saved the full output in your Logs tab).\n\nI found {} lines of log entries. Add your Claude API key in Settings so I can read through them, reason step-by-step, and tell you the exact cause in plain English.",
+                    "Found {} log lines from the last 4 hours (open the drawer below to view, or add a Claude key in Settings for automatic diagnosis).",
                     lines
                 )
             }
@@ -785,7 +782,7 @@ impl ClaudeEngine {
                     depends_on_action_id: None,
                 });
             }
-            "I checked your live audio devices and network connections (logged to your Command Log). Expand the drawer below for details, or add a Claude API key in Settings for deep diagnosis.".into()
+            "Audio and network check complete. Open the drawer below for details.".into()
         } else if lower.contains("disk")
             || lower.contains("storage")
             || lower.contains("space")
@@ -851,15 +848,8 @@ impl ClaudeEngine {
                 )
             }
         } else {
-            let mem_count = memory.list(50).map(|m| m.len()).unwrap_or(0);
-            let log_count = audit.list_commands(200, "").map(|c| c.len()).unwrap_or(0);
-            format!(
-                "I'm running in Local Mode on {} ({}).\n\n• Machine Memory: {} saved note(s)\n• Command Audit Log: {} logged command(s)\n\nPaste your Claude API key in Settings to unlock full direct terminal investigation, step-by-step reasoning, and plain-English explanations for any issue you hit!",
-                profile.os_name,
-                if profile.is_immutable_os { "Immutable OS aware" } else { &profile.arch },
-                mem_count,
-                log_count
-            )
+            let _ = (profile, memory, audit);
+            "Local Mode handles quick checks (crashes, audio, Wi-Fi, disk space, and finding files).\n\nAdd a Claude API key in Settings to let IT gAI investigate custom questions like this directly in your terminal.".into()
         };
 
         let pending_action = proposed_action.clone().map(|action| PendingAction {
@@ -1099,13 +1089,12 @@ fn build_system_blocks(
     config: &AppConfig,
 ) -> Value {
     let style_rule = if config.technical_mode {
-        "LANGUAGE MODE: TECHNICAL MODE IS ON.\n\
-         - Speak crisply like a senior systems engineer. Include exact service names, flags, file paths, and commands directly."
+        "LANGUAGE MODE: TECHNICAL.\n\
+         - Be concise, direct, zero filler. Include exact commands, service names, and paths."
     } else {
-        "LANGUAGE MODE: NON-TECHNICAL / PLAIN ENGLISH (DEFAULT).\n\
-         - Speak like a calm, friendly IT guy talking to a non-technical person.\n\
-         - Avoid terminal jargon in your main explanation unless necessary.\n\
-         - Lead with what actually happened and what we should do in 1-3 simple sentences."
+        "LANGUAGE MODE: PLAIN ENGLISH (DEFAULT).\n\
+         - Be crisp, calm, and jargon-free. No filler phrases or fluff.\n\
+         - Lead with what happened and the next step in 1–3 short sentences."
     };
 
     let static_rules = format!(

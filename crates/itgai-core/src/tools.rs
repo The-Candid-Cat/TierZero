@@ -17,6 +17,7 @@ pub struct HealthPulse {
     pub ram_used_gb: f64,
     pub ram_total_gb: f64,
     pub ram_pct: f32,
+    pub gpu_short: String,
     pub gpu_summary: String,
     pub disk_free_gb: f64,
     pub disk_used_pct: f32,
@@ -258,7 +259,7 @@ pub fn sample_health_pulse() -> HealthPulse {
     };
 
     let recent_error_count = quick_recent_crash_count();
-    let gpu_summary = sample_gpu_summary();
+    let (gpu_short, gpu_summary) = sample_gpu_metrics();
     let (disk_free_gb, disk_used_pct) = sample_primary_disk();
 
     let (status, summary) = if recent_error_count > 0 {
@@ -287,6 +288,7 @@ pub fn sample_health_pulse() -> HealthPulse {
         ram_used_gb,
         ram_total_gb,
         ram_pct,
+        gpu_short,
         gpu_summary,
         disk_free_gb,
         disk_used_pct,
@@ -320,11 +322,11 @@ fn sample_primary_disk() -> (f64, f32) {
     best.unwrap_or((0.0, 0.0))
 }
 
-fn sample_gpu_summary() -> String {
+fn sample_gpu_metrics() -> (String, String) {
     #[cfg(target_os = "linux")]
     {
         let mut parts = Vec::new();
-        // Check NVIDIA via nvidia-smi (fast query, ~15ms)
+        let mut short = String::new();
         if let Ok(out) = Command::new("nvidia-smi")
             .args([
                 "--query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu",
@@ -337,22 +339,30 @@ fn sample_gpu_summary() -> String {
                 if let Some(line) = s.lines().next() {
                     let cols: Vec<&str> = line.split(',').map(|c| c.trim()).collect();
                     if cols.len() >= 4 {
+                        let util = cols[0];
                         let temp = cols[3].split('.').next().unwrap_or(cols[3]);
+                        short = if util == "0" {
+                            format!("{}°C", temp)
+                        } else {
+                            format!("{}% · {}°C", util, temp)
+                        };
                         parts.push(format!(
                             "NVIDIA {}% ({}/{}MB, {}°C)",
-                            cols[0], cols[1], cols[2], temp
+                            util, cols[1], cols[2], temp
                         ));
                     }
                 }
             }
         }
-        // Check AMD/Intel DRM busy percent via sysfs (instant file read)
         if let Ok(entries) = fs::read_dir("/sys/class/drm") {
             for e in entries.flatten() {
                 let busy = e.path().join("device/gpu_busy_percent");
                 if let Ok(val) = fs::read_to_string(&busy) {
                     let pct = val.trim();
                     if !pct.is_empty() && pct.chars().all(|c| c.is_ascii_digit()) {
+                        if short.is_empty() {
+                            short = format!("{}%", pct);
+                        }
                         parts.push(format!("iGPU {}%", pct));
                         break;
                     }
@@ -360,14 +370,14 @@ fn sample_gpu_summary() -> String {
             }
         }
         if parts.is_empty() {
-            "n/a".into()
+            ("n/a".into(), "n/a".into())
         } else {
-            parts.join(" · ")
+            (short, parts.join(" · "))
         }
     }
     #[cfg(not(target_os = "linux"))]
     {
-        "n/a".into()
+        ("n/a".into(), "n/a".into())
     }
 }
 
