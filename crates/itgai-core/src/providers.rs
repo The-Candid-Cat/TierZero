@@ -1,0 +1,789 @@
+use crate::config::{ModelEntry, ProviderKind};
+use crate::local_models::resolve_local_v1_url;
+use crate::memory::NewMemoryEntry;
+use crate::tools::ProposedAction;
+use anyhow::{anyhow, Result};
+use reqwest::blocking::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderToolCall {
+    pub id: String,
+    pub name: String,
+    pub input: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum TurnItem {
+    UserText(String),
+    Assistant {
+        text: String,
+        reasoning: Option<String>,
+        tool_calls: Vec<ProviderToolCall>,
+        /// Preserves Anthropic native content blocks (including thinking signatures)
+        raw_anthropic_content: Option<Vec<Value>>,
+    },
+    ToolResults(Vec<ToolResultItem>),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolResultItem {
+    pub call_id: String,
+    pub tool_name: String,
+    pub output: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProviderReply {
+    pub text: String,
+    pub reasoning: Option<String>,
+    pub tool_calls: Vec<ProviderToolCall>,
+    pub raw_anthropic_content: Option<Vec<Value>>,
+    pub estimated_usd: f64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
+
+pub fn call_provider(
+    client: &Client,
+    model: &ModelEntry,
+    static_system: &str,
+    live_context: &str,
+    turns: &[TurnItem],
+    tools_enabled: bool,
+    extended_thinking: bool,
+) -> Result<ProviderReply> {
+    match model.provider {
+        ProviderKind::Anthropic => call_anthropic(
+            client,
+            model,
+            static_system,
+            live_context,
+            turns,
+            tools_enabled,
+            extended_thinking,
+        ),
+        ProviderKind::Gemini => {
+            call_gemini(client, model, static_system, live_context, turns, tools_enabled)
+        }
+        ProviderKind::OpenAi | ProviderKind::OpenRouter | ProviderKind::LocalOpenAi => {
+            call_openai_compat(client, model, static_system, live_context, turns, tools_enabled)
+        }
+    }
+}
+
+fn call_anthropic(
+    client: &Client,
+    model: &ModelEntry,
+    static_system: &str,
+    live_context: &str,
+    turns: &[TurnItem],
+    tools_enabled: bool,
+    mut use_thinking: bool,
+) -> Result<ProviderReply> {
+    let mut messages = Vec::new();
+    for t in turns {
+        match t {
+            TurnItem::UserText(s) => {
+                messages.push(json!({ "role": "user", "content": s }));
+            }
+            TurnItem::Assistant {
+                text,
+                tool_calls,
+                raw_anthropic_content,
+                ..
+            } => {
+                if let Some(raw) = raw_anthropic_content {
+                    messages.push(json!({ "role": "assistant", "content": raw }));
+                } else {
+                    let mut blocks = Vec::new();
+                    if !text.trim().is_empty() {
+                        blocks.push(json!({ "type": "text", "text": text }));
+                    }
+                    for tc in tool_calls {
+                        blocks.push(json!({
+                            "type": "tool_use",
+                            "id": tc.id,
+                            "name": tc.name,
+                            "input": tc.input
+                        }));
+                    }
+                    messages.push(json!({ "role": "assistant", "content": blocks }));
+                }
+            }
+            TurnItem::ToolResults(results) => {
+                let blocks: Vec<Value> = results
+                    .iter()
+                    .map(|r| {
+                        json!({
+                            "type": "tool_result",
+                            "tool_use_id": r.call_id,
+                            "content": r.output
+                        })
+                    })
+                    .collect();
+                messages.push(json!({ "role": "user", "content": blocks }));
+            }
+        }
+    }
+
+    let system_blocks = json!([
+        {
+            "type": "text",
+            "text": static_system,
+            "cache_control": { "type": "ephemeral" }
+        },
+        {
+            "type": "text",
+            "text": live_context
+        }
+    ]);
+
+    for attempt in 0..2 {
+        let mut body = json!({
+            "model": model.model_name.trim(),
+            "max_tokens": if use_thinking { 4096 } else { 1800 },
+            "system": system_blocks,
+            "messages": messages,
+        });
+        if tools_enabled {
+            body["tools"] = anthropic_tools_schema();
+        }
+        if use_thinking {
+            body["thinking"] = json!({ "type": "enabled", "budget_tokens": 2048 });
+        }
+
+        let resp = client
+            .post("https://api.anthropic.com/v1/messages")
+            .header("x-api-key", model.api_key.trim())
+            .header("anthropic-version", "2023-06-01")
+            .header("content-type", "application/json")
+            .json(&body)
+            .send()?;
+
+        let status = resp.status();
+        let payload: Value = resp
+            .json()
+            .map_err(|e| anyhow!("Claude response error (HTTP {}): {}", status, e))?;
+
+        if !status.is_success() {
+            let err_msg = payload["error"]["message"]
+                .as_str()
+                .unwrap_or("Anthropic API error");
+            if attempt == 0 && use_thinking && err_msg.to_lowercase().contains("thinking") {
+                use_thinking = false;
+                continue;
+            }
+            return Err(anyhow!("Claude ({}): {}", status, err_msg));
+        }
+
+        let content = payload["content"].as_array().cloned().unwrap_or_default();
+        let mut text_parts = Vec::new();
+        let mut thinking_parts = Vec::new();
+        let mut tool_calls = Vec::new();
+
+        for block in &content {
+            match block["type"].as_str() {
+                Some("thinking") => {
+                    if let Some(t) = block["thinking"].as_str() {
+                        if !t.trim().is_empty() {
+                            thinking_parts.push(t.trim().to_string());
+                        }
+                    }
+                }
+                Some("text") => {
+                    if let Some(t) = block["text"].as_str() {
+                        text_parts.push(t.to_string());
+                    }
+                }
+                Some("tool_use") => {
+                    tool_calls.push(ProviderToolCall {
+                        id: block["id"].as_str().unwrap_or("call_1").to_string(),
+                        name: block["name"].as_str().unwrap_or_default().to_string(),
+                        input: block["input"].clone(),
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        let inp = payload["usage"]["input_tokens"].as_u64().unwrap_or(0);
+        let out = payload["usage"]["output_tokens"].as_u64().unwrap_or(0);
+        let cache_r = payload["usage"]["cache_read_input_tokens"]
+            .as_u64()
+            .unwrap_or(0);
+        let is_haiku = model.model_name.contains("haiku");
+        let (in_rate, out_rate) = if is_haiku { (1.0, 5.0) } else { (3.0, 15.0) };
+        let cost = (inp as f64 * in_rate
+            + cache_r as f64 * (in_rate * 0.1)
+            + out as f64 * out_rate)
+            / 1_000_000.0;
+
+        return Ok(ProviderReply {
+            text: text_parts.join("\n\n"),
+            reasoning: if thinking_parts.is_empty() {
+                None
+            } else {
+                Some(thinking_parts.join("\n\n"))
+            },
+            tool_calls,
+            raw_anthropic_content: Some(content),
+            estimated_usd: cost,
+            input_tokens: inp,
+            output_tokens: out,
+        });
+    }
+
+    Err(anyhow!("Claude request failed"))
+}
+
+fn call_gemini(
+    client: &Client,
+    model: &ModelEntry,
+    static_system: &str,
+    live_context: &str,
+    turns: &[TurnItem],
+    tools_enabled: bool,
+) -> Result<ProviderReply> {
+    let mut contents = Vec::new();
+    for t in turns {
+        match t {
+            TurnItem::UserText(s) => {
+                contents.push(json!({
+                    "role": "user",
+                    "parts": [{ "text": s }]
+                }));
+            }
+            TurnItem::Assistant {
+                text, tool_calls, ..
+            } => {
+                let mut parts = Vec::new();
+                if !text.trim().is_empty() {
+                    parts.push(json!({ "text": text }));
+                }
+                for tc in tool_calls {
+                    parts.push(json!({
+                        "functionCall": {
+                            "name": tc.name,
+                            "args": tc.input
+                        }
+                    }));
+                }
+                if !parts.is_empty() {
+                    contents.push(json!({
+                        "role": "model",
+                        "parts": parts
+                    }));
+                }
+            }
+            TurnItem::ToolResults(results) => {
+                let parts: Vec<Value> = results
+                    .iter()
+                    .map(|r| {
+                        json!({
+                            "functionResponse": {
+                                "name": r.tool_name,
+                                "response": { "result": r.output }
+                            }
+                        })
+                    })
+                    .collect();
+                contents.push(json!({
+                    "role": "user",
+                    "parts": parts
+                }));
+            }
+        }
+    }
+
+    let full_system = format!("{}\n\n{}", static_system, live_context);
+    let mut body = json!({
+        "systemInstruction": {
+            "parts": [{ "text": full_system }]
+        },
+        "contents": contents,
+        "generationConfig": {
+            "maxOutputTokens": 2048
+        }
+    });
+    if tools_enabled {
+        body["tools"] = json!([{
+            "functionDeclarations": gemini_tools_schema()
+        }]);
+    }
+
+    let model_id = model.model_name.trim().trim_start_matches("models/");
+    let url = format!(
+        "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
+        model_id,
+        model.api_key.trim()
+    );
+
+    let resp = client
+        .post(&url)
+        .header("content-type", "application/json")
+        .json(&body)
+        .send()?;
+
+    let status = resp.status();
+    let payload: Value = resp
+        .json()
+        .map_err(|e| anyhow!("Gemini response error (HTTP {}): {}", status, e))?;
+
+    if !status.is_success() {
+        let err_msg = payload["error"]["message"]
+            .as_str()
+            .unwrap_or("Gemini API error");
+        return Err(anyhow!("Gemini ({}): {}", status, err_msg));
+    }
+
+    let parts = payload["candidates"][0]["content"]["parts"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+
+    let mut text_parts = Vec::new();
+    let mut thinking_parts = Vec::new();
+    let mut tool_calls = Vec::new();
+
+    for (idx, p) in parts.iter().enumerate() {
+        if p["thought"].as_bool() == Some(true) {
+            if let Some(t) = p["text"].as_str() {
+                if !t.trim().is_empty() {
+                    thinking_parts.push(t.trim().to_string());
+                }
+            }
+        } else if let Some(t) = p["text"].as_str() {
+            if !t.trim().is_empty() {
+                text_parts.push(t.to_string());
+            }
+        } else if let Some(fc) = p.get("functionCall") {
+            let name = fc["name"].as_str().unwrap_or_default().to_string();
+            let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
+            tool_calls.push(ProviderToolCall {
+                id: format!("gem_call_{}", idx),
+                name,
+                input: args,
+            });
+        }
+    }
+
+    let inp = payload["usageMetadata"]["promptTokenCount"]
+        .as_u64()
+        .unwrap_or(0);
+    let out = payload["usageMetadata"]["candidatesTokenCount"]
+        .as_u64()
+        .unwrap_or(0);
+
+    Ok(ProviderReply {
+        text: text_parts.join("\n\n"),
+        reasoning: if thinking_parts.is_empty() {
+            None
+        } else {
+            Some(thinking_parts.join("\n\n"))
+        },
+        tool_calls,
+        raw_anthropic_content: None,
+        estimated_usd: 0.0, // Free tier / varies
+        input_tokens: inp,
+        output_tokens: out,
+    })
+}
+
+fn call_openai_compat(
+    client: &Client,
+    model: &ModelEntry,
+    static_system: &str,
+    live_context: &str,
+    turns: &[TurnItem],
+    tools_enabled: bool,
+) -> Result<ProviderReply> {
+    let base_url = match model.provider {
+        ProviderKind::OpenAi => "https://api.openai.com/v1".to_string(),
+        ProviderKind::OpenRouter => "https://openrouter.ai/api/v1".to_string(),
+        ProviderKind::LocalOpenAi => resolve_local_v1_url(&model.base_url),
+        _ => "https://api.openai.com/v1".to_string(),
+    };
+    let endpoint = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+
+    let mut messages = vec![json!({
+        "role": "system",
+        "content": format!("{}\n\n{}", static_system, live_context)
+    })];
+
+    for t in turns {
+        match t {
+            TurnItem::UserText(s) => {
+                messages.push(json!({ "role": "user", "content": s }));
+            }
+            TurnItem::Assistant {
+                text, tool_calls, ..
+            } => {
+                if tool_calls.is_empty() {
+                    messages.push(json!({ "role": "assistant", "content": text }));
+                } else {
+                    let tcs: Vec<Value> = tool_calls
+                        .iter()
+                        .map(|tc| {
+                            json!({
+                                "id": tc.id,
+                                "type": "function",
+                                "function": {
+                                    "name": tc.name,
+                                    "arguments": serde_json::to_string(&tc.input).unwrap_or_else(|_| "{}".into())
+                                }
+                            })
+                        })
+                        .collect();
+                    messages.push(json!({
+                        "role": "assistant",
+                        "content": if text.is_empty() { Value::Null } else { json!(text) },
+                        "tool_calls": tcs
+                    }));
+                }
+            }
+            TurnItem::ToolResults(results) => {
+                for r in results {
+                    messages.push(json!({
+                        "role": "tool",
+                        "tool_call_id": r.call_id,
+                        "content": r.output
+                    }));
+                }
+            }
+        }
+    }
+
+    let mut send_tools = tools_enabled;
+    for attempt in 0..2 {
+        let mut body = json!({
+            "model": model.model_name.trim(),
+            "messages": messages,
+        });
+        if send_tools {
+            body["tools"] = openai_tools_schema();
+        }
+
+        let mut req = client
+            .post(&endpoint)
+            .header("content-type", "application/json");
+        if !model.api_key.trim().is_empty() {
+            req = req.header("Authorization", format!("Bearer {}", model.api_key.trim()));
+        }
+
+        let resp = req.json(&body).send().map_err(|e| {
+            anyhow!(
+                "{} connection failed ({}): {}",
+                model.name,
+                endpoint,
+                e
+            )
+        })?;
+
+        let status = resp.status();
+        let payload: Value = resp
+            .json()
+            .map_err(|e| anyhow!("{} response error (HTTP {}): {}", model.name, status, e))?;
+
+        if !status.is_success() {
+            let err_msg = payload["error"]["message"]
+                .as_str()
+                .or_else(|| payload["error"].as_str())
+                .unwrap_or("API error");
+            // Some small local models don't support tool calling; retry once cleanly without tools
+            if attempt == 0
+                && send_tools
+                && model.is_local()
+                && err_msg.to_lowercase().contains("tool")
+            {
+                send_tools = false;
+                continue;
+            }
+            return Err(anyhow!("{} ({}): {}", model.name, status, err_msg));
+        }
+
+        let msg = &payload["choices"][0]["message"];
+        let text = msg["content"].as_str().unwrap_or("").to_string();
+        let reasoning = msg["reasoning_content"]
+            .as_str()
+            .or_else(|| msg["reasoning"].as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let mut tool_calls = Vec::new();
+        if let Some(arr) = msg["tool_calls"].as_array() {
+            for (idx, tc) in arr.iter().enumerate() {
+                let id = tc["id"]
+                    .as_str()
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| format!("oai_call_{}", idx));
+                let name = tc["function"]["name"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                let args_val = match &tc["function"]["arguments"] {
+                    Value::String(s) => serde_json::from_str(s).unwrap_or_else(|_| json!({})),
+                    other => other.clone(),
+                };
+                tool_calls.push(ProviderToolCall {
+                    id,
+                    name,
+                    input: args_val,
+                });
+            }
+        }
+
+        let inp = payload["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
+        let out = payload["usage"]["completion_tokens"].as_u64().unwrap_or(0);
+        let cost = if model.is_local() {
+            0.0
+        } else {
+            (inp as f64 * 2.0 + out as f64 * 8.0) / 1_000_000.0
+        };
+
+        return Ok(ProviderReply {
+            text,
+            reasoning,
+            tool_calls,
+            raw_anthropic_content: None,
+            estimated_usd: cost,
+            input_tokens: inp,
+            output_tokens: out,
+        });
+    }
+
+    Err(anyhow!("{} request failed", model.name))
+}
+
+/// Dedicated second-opinion safety review before showing an irreversible/severe action card.
+pub fn review_irreversible_action(
+    client: &Client,
+    reviewer: &ModelEntry,
+    action: &ProposedAction,
+    os_summary: &str,
+) -> Option<String> {
+    let prompt = format!(
+        "A desktop IT assistant is about to ask a non-technical user to approve an IRREVERSIBLE command on {}:\n\
+         Title: {}\n\
+         Command: `{}`\n\
+         Proposed impact: {}\n\n\
+         In 1-2 stark, plain-English sentences: confirm the exact worst-case consequence the moment this runs, and say if a safer reversible alternative exists. No fluff.",
+        os_summary, action.title, action.command, action.consequence_plain
+    );
+    let turns = vec![TurnItem::UserText(prompt)];
+    call_provider(
+        client,
+        reviewer,
+        "You are a blunt desktop safety reviewer protecting a non-technical user from irreversible damage.",
+        "",
+        &turns,
+        false,
+        false,
+    )
+    .ok()
+    .map(|r| r.text.trim().to_string())
+    .filter(|s| !s.is_empty())
+}
+
+/// Uses the configured Summary model to distill a completed fix into a clean Machine Memory entry.
+pub fn summarize_fix_for_memory(
+    client: &Client,
+    summarizer: &ModelEntry,
+    action: &ProposedAction,
+    output: &str,
+) -> Option<NewMemoryEntry> {
+    let prompt = format!(
+        "Summarize this completed desktop IT fix as JSON with keys: title, symptom, root_cause, solution, revert_hint, tags.\n\
+         Action: {}\nExplanation: {}\nCommand: {}\nUndo: {}\nOutput: {}\n\
+         Return ONLY valid JSON.",
+        action.title, action.explanation, action.command, action.undo_hint, output
+    );
+    let turns = vec![TurnItem::UserText(prompt)];
+    let reply = call_provider(
+        client,
+        summarizer,
+        "Return compact valid JSON only with string fields: title, symptom, root_cause, solution, revert_hint, tags.",
+        "",
+        &turns,
+        false,
+        false,
+    )
+    .ok()?;
+
+    let cleaned = reply
+        .text
+        .trim()
+        .trim_start_matches("```json")
+        .trim_start_matches("```")
+        .trim_end_matches("```")
+        .trim();
+    let v: Value = serde_json::from_str(cleaned).ok()?;
+    let title = v["title"].as_str()?.trim().to_string();
+    if title.is_empty() {
+        return None;
+    }
+    Some(NewMemoryEntry {
+        category: "fix".into(),
+        title,
+        symptom: v["symptom"].as_str().unwrap_or("").to_string(),
+        root_cause: v["root_cause"].as_str().unwrap_or("").to_string(),
+        solution: v["solution"]
+            .as_str()
+            .unwrap_or(&action.explanation)
+            .to_string(),
+        revert_hint: v["revert_hint"]
+            .as_str()
+            .unwrap_or(&action.undo_hint)
+            .to_string(),
+        tags: v["tags"].as_str().unwrap_or("auto-summary").to_string(),
+    })
+}
+
+fn tool_specs() -> Vec<(&'static str, &'static str, Value)> {
+    vec![
+        (
+            "run_terminal_readonly",
+            "Auto-runs ANY strictly read-only terminal command directly (Linux sh / Windows PowerShell) and returns stdout/stderr. Every run is logged with your reason.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string", "description": "Exact read-only terminal command to run" },
+                    "reason": { "type": "string", "description": "Short plain-English reason recorded in Command Log" }
+                },
+                "required": ["command", "reason"]
+            }),
+        ),
+        (
+            "find_files",
+            "Fast local file and document search across the user's home directory.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "name_query": { "type": "string" },
+                    "extension": { "type": "string" },
+                    "content_contains": { "type": "string" },
+                    "directory": { "type": "string" }
+                }
+            }),
+        ),
+        (
+            "read_terminal_history",
+            "Reads the user's recent shell history (bash/zsh/fish/PowerShell) for the past X days (secrets redacted).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "days": { "type": "integer" },
+                    "filter": { "type": "string" }
+                }
+            }),
+        ),
+        (
+            "read_clipboard",
+            "Reads the user's current clipboard text (secrets redacted).",
+            json!({ "type": "object", "properties": {} }),
+        ),
+        (
+            "search_memory",
+            "Searches the local Machine Memory ledger of past fixes and workarounds.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" }
+                },
+                "required": ["query"]
+            }),
+        ),
+        (
+            "save_memory",
+            "Saves a confirmed fix, setting, or workaround to Machine Memory.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "category": { "type": "string", "enum": ["fix", "workaround", "setting", "quirk", "note"] },
+                    "title": { "type": "string" },
+                    "symptom": { "type": "string" },
+                    "root_cause": { "type": "string" },
+                    "solution": { "type": "string" },
+                    "revert_hint": { "type": "string" },
+                    "tags": { "type": "string" }
+                },
+                "required": ["category", "title", "solution"]
+            }),
+        ),
+        (
+            "propose_action",
+            "Proposes a state-changing terminal command. Always provide an exact undo_command for reversible fixes and stark plain-English consequence_plain for irreversible commands.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string" },
+                    "explanation": { "type": "string" },
+                    "consequence_plain": { "type": "string" },
+                    "command": { "type": "string" },
+                    "reversibility": { "type": "string", "enum": ["reversible", "irreversible"] },
+                    "severity": { "type": "string", "enum": ["trivial", "moderate", "severe", "catastrophic"] },
+                    "needs_admin": { "type": "boolean" },
+                    "undo_command": { "type": "string" },
+                    "undo_hint": { "type": "string" },
+                    "depends_on_action_id": { "type": "integer" }
+                },
+                "required": ["title", "explanation", "consequence_plain", "command", "reversibility", "severity", "needs_admin"]
+            }),
+        ),
+    ]
+}
+
+fn anthropic_tools_schema() -> Value {
+    let specs = tool_specs();
+    let last = specs.len().saturating_sub(1);
+    let arr: Vec<Value> = specs
+        .into_iter()
+        .enumerate()
+        .map(|(i, (name, desc, schema))| {
+            let mut obj = json!({
+                "name": name,
+                "description": desc,
+                "input_schema": schema
+            });
+            if i == last {
+                obj["cache_control"] = json!({ "type": "ephemeral" });
+            }
+            obj
+        })
+        .collect();
+    Value::Array(arr)
+}
+
+fn openai_tools_schema() -> Value {
+    Value::Array(
+        tool_specs()
+            .into_iter()
+            .map(|(name, desc, schema)| {
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "description": desc,
+                        "parameters": schema
+                    }
+                })
+            })
+            .collect(),
+    )
+}
+
+fn gemini_tools_schema() -> Value {
+    Value::Array(
+        tool_specs()
+            .into_iter()
+            .map(|(name, desc, schema)| {
+                json!({
+                    "name": name,
+                    "description": desc,
+                    "parameters": schema
+                })
+            })
+            .collect(),
+    )
+}

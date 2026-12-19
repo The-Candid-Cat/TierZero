@@ -1,14 +1,17 @@
 use crate::audit::{AuditStore, NewCommandLog};
-use crate::config::{AppConfig, ModelMode};
+use crate::config::{AppConfig, ModelEntry, RoutingRole};
 use crate::memory::{MemoryStore, NewMemoryEntry};
 use crate::profile::MachineProfile;
+use crate::providers::{
+    call_provider, review_irreversible_action, summarize_fix_for_memory, ToolResultItem, TurnItem,
+};
 use crate::redact::redact_secrets;
 use crate::shell_history::{load_shell_history, shell_history_prompt_context};
 use crate::tools::{self, ActionExecutionResult, FileMatch, ProposedAction};
 use anyhow::{anyhow, Result};
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,41 +46,18 @@ pub struct ChatMessage {
 pub struct PendingAction {
     pub action: ProposedAction,
     pub tool_use_id: Option<String>,
-    pub model_used: String,
-    pub api_messages: Vec<Value>,
+    pub model_entry: Option<ModelEntry>,
+    pub turns: Vec<TurnItem>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct CostTracker {
     pub input_tokens: u64,
-    pub cache_read_tokens: u64,
-    pub cache_write_tokens: u64,
     pub output_tokens: u64,
     pub estimated_usd: f64,
 }
 
 impl CostTracker {
-    pub fn record(&mut self, model: &str, usage: &Value) {
-        let inp = usage["input_tokens"].as_u64().unwrap_or(0);
-        let out = usage["output_tokens"].as_u64().unwrap_or(0);
-        let cache_r = usage["cache_read_input_tokens"].as_u64().unwrap_or(0);
-        let cache_w = usage["cache_creation_input_tokens"].as_u64().unwrap_or(0);
-
-        self.input_tokens += inp;
-        self.output_tokens += out;
-        self.cache_read_tokens += cache_r;
-        self.cache_write_tokens += cache_w;
-
-        let is_haiku = model.contains("haiku");
-        let (in_rate, out_rate) = if is_haiku { (1.0, 5.0) } else { (3.0, 15.0) };
-        let cost = (inp as f64 * in_rate
-            + cache_w as f64 * (in_rate * 1.25)
-            + cache_r as f64 * (in_rate * 0.10)
-            + out as f64 * out_rate)
-            / 1_000_000.0;
-        self.estimated_usd += cost;
-    }
-
     pub fn display_cents(&self) -> String {
         if self.estimated_usd <= 0.0 {
             "$0.00".into()
@@ -117,24 +97,39 @@ impl ClaudeEngine {
         Self { client }
     }
 
-    pub fn select_model(&self, prompt: &str, config: &AppConfig) -> String {
-        match config.model_mode {
-            ModelMode::Fast => config.fast_model.clone(),
-            ModelMode::Deep => config.deep_model.clone(),
-            ModelMode::Auto => {
-                let lower = prompt.to_lowercase();
-                let simple_lookup = (lower.starts_with("where ") || lower.starts_with("find "))
-                    && !lower.contains("crash")
-                    && !lower.contains("error")
-                    && !lower.contains("broken")
-                    && !lower.contains("fix");
-                if simple_lookup {
-                    config.fast_model.clone()
-                } else {
-                    // Default to Sonnet for thorough reasoning & terminal diagnostics
-                    config.deep_model.clone()
-                }
-            }
+    fn classify_role(prompt: &str) -> RoutingRole {
+        let lower = prompt.to_lowercase();
+        let wants_fix_or_deep = [
+            "fix",
+            "solve",
+            "crash",
+            "froze",
+            "freeze",
+            "broken",
+            "not working",
+            "doesn't work",
+            "won't",
+            "error",
+            "failed",
+            "restart",
+            "install",
+            "remove",
+            "delete",
+            "clean",
+            "why",
+            "add ",
+            "change ",
+            "enable",
+            "disable",
+            "slow",
+            "lag",
+        ]
+        .iter()
+        .any(|kw| lower.contains(kw));
+        if wants_fix_or_deep {
+            RoutingRole::ReasoningAndFixes
+        } else {
+            RoutingRole::ReadOnly
         }
     }
 
@@ -149,22 +144,29 @@ impl ClaudeEngine {
         memory: &MemoryStore,
         audit: &AuditStore,
     ) -> Result<AgentResponse> {
-        if !config.has_api_key() {
+        if !config.has_any_model() {
             return Ok(self.run_local_mode(session_id, user_input, profile, memory, audit, config));
         }
 
-        let model = self.select_model(user_input, config);
-        let mut api_messages: Vec<Value> = Vec::new();
+        let role = Self::classify_role(user_input);
+        let primary = config
+            .resolve_model(role)
+            .cloned()
+            .ok_or_else(|| anyhow!("No AI model configured."))?;
+
+        let mut turns: Vec<TurnItem> = Vec::new();
         for msg in history.iter().rev().take(8).rev() {
-            let role = match msg.role {
-                ChatRole::User => "user",
-                ChatRole::Assistant => "assistant",
-            };
-            if !msg.text.trim().is_empty() {
-                api_messages.push(json!({
-                    "role": role,
-                    "content": msg.text
-                }));
+            if msg.text.trim().is_empty() {
+                continue;
+            }
+            match msg.role {
+                ChatRole::User => turns.push(TurnItem::UserText(msg.text.clone())),
+                ChatRole::Assistant => turns.push(TurnItem::Assistant {
+                    text: msg.text.clone(),
+                    reasoning: None,
+                    tool_calls: Vec::new(),
+                    raw_anthropic_content: None,
+                }),
             }
         }
 
@@ -173,26 +175,43 @@ impl ClaudeEngine {
         } else {
             (user_input.to_string(), 0)
         };
-        api_messages.push(json!({
-            "role": "user",
-            "content": clean_input
-        }));
+        turns.push(TurnItem::UserText(clean_input));
 
-        self.run_claude_loop(
-            session_id,
-            &model,
-            api_messages,
-            config,
-            profile,
-            memory,
-            audit,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            &mut redactions,
-            false,
-            false,
-        )
+        // Try primary model; if auto_fallback is enabled and it fails, try other saved models cleanly
+        let mut candidates = vec![primary];
+        if config.routing.auto_fallback {
+            for m in &config.models {
+                if !candidates.iter().any(|c| c.id == m.id) {
+                    candidates.push(m.clone());
+                }
+            }
+        }
+
+        let mut last_err = String::new();
+        for model in candidates {
+            match self.run_agent_loop(
+                session_id,
+                &model,
+                turns.clone(),
+                config,
+                profile,
+                memory,
+                audit,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                &mut redactions,
+                false,
+                false,
+            ) {
+                Ok(resp) => return Ok(resp),
+                Err(e) => {
+                    last_err = format!("{} failed: {}", model.name, e);
+                }
+            }
+        }
+
+        Err(anyhow!("{}", last_err))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -213,22 +232,29 @@ impl ClaudeEngine {
             (result.output.clone(), 0)
         };
 
-        if !config.has_api_key() || pending.tool_use_id.is_none() {
-            let status_line = if result.success {
-                if pending.action.undo_command.trim().is_empty() {
-                    format!(
-                        "Done — **{}** finished cleanly (logged as step #{}).",
-                        pending.action.title, logged_action_id
-                    )
-                } else {
-                    format!(
-                        "Done — **{}** finished cleanly (logged as step #{}). You can undo this anytime from the **Logs → Commands** tab.",
-                        pending.action.title, logged_action_id
-                    )
+        // Optional post-task Memory Summary using the user's configured Summary model
+        let mut memory_updated = false;
+        if result.success {
+            if let Some(sum_model) = config.resolve_model(RoutingRole::Summary) {
+                if let Some(entry) =
+                    summarize_fix_for_memory(&self.client, sum_model, &pending.action, &clean_out)
+                {
+                    if memory.add(entry).is_ok() {
+                        memory_updated = true;
+                    }
                 }
+            }
+        }
+
+        let Some(ref model) = pending.model_entry else {
+            let status_line = if result.success {
+                format!(
+                    "Done — {} succeeded (step #{} in Logs).",
+                    pending.action.title, logged_action_id
+                )
             } else {
                 format!(
-                    "**{}** ran into an error (exit code {}, logged as step #{}). Expand the log drawer below to inspect the output.",
+                    "{} failed (exit {}, step #{}). Open the output drawer below.",
                     pending.action.title, result.exit_code, logged_action_id
                 )
             };
@@ -251,31 +277,27 @@ impl ClaudeEngine {
                     redactions_count: redactions,
                 },
                 pending_action: None,
-                memory_updated: false,
+                memory_updated,
                 logs_updated: true,
                 cost_delta: CostTracker::default(),
             });
-        }
+        };
 
-        let mut api_messages = pending.api_messages.clone();
+        let mut turns = pending.turns.clone();
         let tool_use_id = pending.tool_use_id.clone().unwrap_or_default();
-        let tool_result_text = format!(
-            "User approved and executed action #{}.\nExit code: {}\nSuccess: {}\nOutput:\n{}",
-            logged_action_id, result.exit_code, result.success, clean_out
-        );
-        api_messages.push(json!({
-            "role": "user",
-            "content": [{
-                "type": "tool_result",
-                "tool_use_id": tool_use_id,
-                "content": tool_result_text
-            }]
-        }));
+        turns.push(TurnItem::ToolResults(vec![ToolResultItem {
+            call_id: tool_use_id,
+            tool_name: "propose_action".into(),
+            output: format!(
+                "User approved and executed action #{}.\nExit code: {}\nSuccess: {}\nOutput:\n{}",
+                logged_action_id, result.exit_code, result.success, clean_out
+            ),
+        }]));
 
-        self.run_claude_loop(
+        self.run_agent_loop(
             session_id,
-            &pending.model_used,
-            api_messages,
+            model,
+            turns,
             config,
             profile,
             memory,
@@ -283,23 +305,23 @@ impl ClaudeEngine {
             vec![ToolTrace {
                 tool_name: "approved_action".into(),
                 command: Some(pending.action.command.clone()),
-                summary: format!("Executed action #{}: {}", logged_action_id, pending.action.title),
+                summary: format!("Executed #{}: {}", logged_action_id, pending.action.title),
                 raw_output: clean_out,
             }],
             Vec::new(),
             Vec::new(),
             &mut redactions,
-            false,
+            memory_updated,
             true,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run_claude_loop(
+    fn run_agent_loop(
         &self,
         session_id: i64,
-        model: &str,
-        mut api_messages: Vec<Value>,
+        model: &ModelEntry,
+        mut turns: Vec<TurnItem>,
         config: &AppConfig,
         profile: &MachineProfile,
         memory: &MemoryStore,
@@ -312,96 +334,46 @@ impl ClaudeEngine {
         mut logs_updated: bool,
     ) -> Result<AgentResponse> {
         let mut cost = CostTracker::default();
-        let system_blocks = build_system_blocks(profile, memory, audit, config);
-        let tools_schema = build_tools_schema();
-        let mut use_thinking = config.extended_thinking;
+        let (static_system, live_context) = build_system_prompts(profile, memory, audit, config);
+        let model_display = format!("{} ({})", model.name, model.provider.label());
 
         for _step in 0..8 {
-            let mut body = json!({
-                "model": model,
-                "max_tokens": if use_thinking { 4096 } else { 1800 },
-                "system": system_blocks,
-                "tools": tools_schema,
-                "messages": api_messages,
+            let reply = call_provider(
+                &self.client,
+                model,
+                &static_system,
+                &live_context,
+                &turns,
+                true,
+                config.extended_thinking,
+            )?;
+
+            cost.input_tokens += reply.input_tokens;
+            cost.output_tokens += reply.output_tokens;
+            cost.estimated_usd += reply.estimated_usd;
+
+            if let Some(ref r) = reply.reasoning {
+                reasoning_parts.push(r.clone());
+            }
+
+            turns.push(TurnItem::Assistant {
+                text: reply.text.clone(),
+                reasoning: reply.reasoning.clone(),
+                tool_calls: reply.tool_calls.clone(),
+                raw_anthropic_content: reply.raw_anthropic_content.clone(),
             });
-            if use_thinking {
-                body["thinking"] = json!({
-                    "type": "enabled",
-                    "budget_tokens": 2048
-                });
-            }
 
-            let resp = self
-                .client
-                .post("https://api.anthropic.com/v1/messages")
-                .header("x-api-key", config.anthropic_api_key.trim())
-                .header("anthropic-version", "2023-06-01")
-                .header("content-type", "application/json")
-                .json(&body)
-                .send()?;
-
-            let status = resp.status();
-            let payload: Value = resp.json().map_err(|e| {
-                anyhow!("Could not read Claude response (HTTP {}): {}", status, e)
-            })?;
-
-            // If extended thinking isn't supported for a custom model override, retry cleanly without it
-            if !status.is_success() {
-                let err_msg = payload["error"]["message"]
-                    .as_str()
-                    .unwrap_or("Unknown Anthropic API error");
-                if use_thinking && err_msg.to_lowercase().contains("thinking") {
-                    use_thinking = false;
-                    continue;
-                }
-                return Err(anyhow!("Claude API error ({}): {}", status, err_msg));
-            }
-
-            if let Some(usage) = payload.get("usage") {
-                cost.record(model, usage);
-            }
-
-            let content = payload["content"].as_array().cloned().unwrap_or_default();
-
-            let mut text_parts = Vec::new();
-            let mut tool_uses = Vec::new();
-            for block in &content {
-                match block["type"].as_str() {
-                    Some("thinking") => {
-                        if let Some(t) = block["thinking"].as_str() {
-                            if !t.trim().is_empty() {
-                                reasoning_parts.push(t.trim().to_string());
-                            }
-                        }
-                    }
-                    Some("text") => {
-                        if let Some(t) = block["text"].as_str() {
-                            text_parts.push(t.to_string());
-                        }
-                    }
-                    Some("tool_use") => tool_uses.push(block.clone()),
-                    _ => {}
-                }
-            }
-
-            // Preserve full assistant content (including thinking signatures) per Anthropic API spec
-            api_messages.push(json!({
-                "role": "assistant",
-                "content": content
-            }));
-
-            if tool_uses.is_empty() {
-                let reasoning = if reasoning_parts.is_empty() {
-                    None
-                } else {
-                    Some(reasoning_parts.join("\n\n---\n\n"))
-                };
+            if reply.tool_calls.is_empty() {
                 return Ok(AgentResponse {
                     message: ChatMessage {
                         role: ChatRole::Assistant,
-                        text: text_parts.join("\n\n"),
-                        reasoning,
-                        model_used: Some(model.to_string()),
+                        text: reply.text,
+                        reasoning: if reasoning_parts.is_empty() {
+                            None
+                        } else {
+                            Some(reasoning_parts.join("\n\n---\n\n"))
+                        },
+                        model_used: Some(model_display),
                         tool_traces: traces,
                         file_matches,
                         proposed_action: None,
@@ -416,13 +388,13 @@ impl ClaudeEngine {
                 });
             }
 
-            // Check if Claude proposed a state-changing action
-            if let Some(propose_call) = tool_uses
+            // Check for propose_action
+            if let Some(propose_call) = reply
+                .tool_calls
                 .iter()
-                .find(|t| t["name"].as_str() == Some("propose_action"))
+                .find(|t| t.name == "propose_action")
             {
-                let input = &propose_call["input"];
-                let tool_use_id = propose_call["id"].as_str().unwrap_or("act_1").to_string();
+                let input = &propose_call.input;
                 let reversibility = input["reversibility"]
                     .as_str()
                     .unwrap_or("reversible")
@@ -431,8 +403,8 @@ impl ClaudeEngine {
                 let needs_admin = input["needs_admin"].as_bool().unwrap_or(false);
                 let undo_command = input["undo_command"].as_str().unwrap_or("").to_string();
 
-                let action = ProposedAction {
-                    id: tool_use_id.clone(),
+                let mut action = ProposedAction {
+                    id: propose_call.id.clone(),
                     title: input["title"]
                         .as_str()
                         .unwrap_or("Apply fix")
@@ -454,13 +426,32 @@ impl ClaudeEngine {
                     depends_on_action_id: input["depends_on_action_id"].as_i64(),
                 };
 
-                // Auto-run ALL reversible fixes when user enabled auto_run_reversible;
-                // irreversible / severe-loss commands ALWAYS pause for explicit approval!
                 let is_irreversible =
                     reversibility == "irreversible" || severity == "catastrophic";
-                let can_auto_run = config.auto_run_reversible && !is_irreversible;
 
-                if can_auto_run {
+                // If irreversible AND a dedicated reviewer model is configured, run a second-opinion safety audit!
+                if is_irreversible {
+                    if let Some(reviewer) = config.resolve_model(RoutingRole::IrreversibleReview) {
+                        if reviewer.id != model.id {
+                            if let Some(second_opinion) = review_irreversible_action(
+                                &self.client,
+                                reviewer,
+                                &action,
+                                &profile.os_name,
+                            ) {
+                                action.consequence_plain = format!(
+                                    "{}\n\nSafety review ({}): {}",
+                                    action.consequence_plain, reviewer.name, second_opinion
+                                )
+                                .trim()
+                                .to_string();
+                            }
+                        }
+                    }
+                }
+
+                // Auto-run reversible fixes if enabled
+                if config.auto_run_reversible && !is_irreversible {
                     let exec = tools::execute_approved_action(&action);
                     let (clean_out, r_cnt) = if config.redaction_enabled {
                         redact_secrets(&exec.output)
@@ -495,52 +486,44 @@ impl ClaudeEngine {
                     traces.push(ToolTrace {
                         tool_name: "auto_reversible_fix".into(),
                         command: Some(action.command.clone()),
-                        summary: format!("Auto-ran reversible fix #{} (logged & undoable)", act_id),
+                        summary: format!("Auto-ran fix #{} (logged & undoable)", act_id),
                         raw_output: clean_out.clone(),
                     });
 
-                    api_messages.push(json!({
-                        "role": "user",
-                        "content": [{
-                            "type": "tool_result",
-                            "tool_use_id": tool_use_id,
-                            "content": format!(
-                                "Reversible action #{} executed automatically per user preference (logged & undoable).\nExit code: {}\nSuccess: {}\nOutput:\n{}",
-                                act_id, exec.exit_code, exec.success, clean_out
-                            )
-                        }]
-                    }));
+                    turns.push(TurnItem::ToolResults(vec![ToolResultItem {
+                        call_id: propose_call.id.clone(),
+                        tool_name: "propose_action".into(),
+                        output: format!(
+                            "Reversible action #{} executed automatically (logged & undoable).\nExit code: {}\nSuccess: {}\nOutput:\n{}",
+                            act_id, exec.exit_code, exec.success, clean_out
+                        ),
+                    }]));
                     continue;
                 }
 
-                let reply_text = if text_parts.is_empty() {
-                    if action.reversibility == "irreversible" {
+                let reply_text = if reply.text.trim().is_empty() {
+                    if is_irreversible {
                         format!(
-                            "I found a fix (**{}**), but it is **irreversible** and requires your explicit approval below.",
+                            "I found a fix ({}), but it is irreversible and requires your approval below.",
                             action.title
                         )
                     } else {
-                        format!(
-                            "I diagnosed the issue and prepared a fix: **{}**. Review the plain-English summary below if you want me to run it.",
-                            action.title
-                        )
+                        format!("Ready to apply: {}.", action.title)
                     }
                 } else {
-                    text_parts.join("\n\n")
-                };
-
-                let reasoning = if reasoning_parts.is_empty() {
-                    None
-                } else {
-                    Some(reasoning_parts.join("\n\n---\n\n"))
+                    reply.text
                 };
 
                 return Ok(AgentResponse {
                     message: ChatMessage {
                         role: ChatRole::Assistant,
                         text: reply_text,
-                        reasoning,
-                        model_used: Some(model.to_string()),
+                        reasoning: if reasoning_parts.is_empty() {
+                            None
+                        } else {
+                            Some(reasoning_parts.join("\n\n---\n\n"))
+                        },
+                        model_used: Some(model_display),
                         tool_traces: traces,
                         file_matches,
                         proposed_action: Some(action.clone()),
@@ -550,9 +533,9 @@ impl ClaudeEngine {
                     },
                     pending_action: Some(PendingAction {
                         action,
-                        tool_use_id: Some(tool_use_id),
-                        model_used: model.to_string(),
-                        api_messages,
+                        tool_use_id: Some(propose_call.id.clone()),
+                        model_entry: Some(model.clone()),
+                        turns,
                     }),
                     memory_updated,
                     logs_updated,
@@ -560,15 +543,11 @@ impl ClaudeEngine {
                 });
             }
 
-            // Execute all read-only / diagnostic calls automatically & log every terminal command!
-            let mut tool_results_content = Vec::new();
-            for call in tool_uses {
-                let id = call["id"].as_str().unwrap_or_default().to_string();
-                let name = call["name"].as_str().unwrap_or_default();
-                let input = &call["input"];
-
+            // Execute read-only / auto tools and feed results back
+            let mut results = Vec::new();
+            for call in &reply.tool_calls {
                 let (raw_output, summary, cmd_opt, new_files, mem_changed, did_log) =
-                    execute_auto_tool(session_id, name, input, memory, audit, config);
+                    execute_auto_tool(session_id, &call.name, &call.input, memory, audit, config);
                 if !new_files.is_empty() {
                     file_matches.extend(new_files);
                 }
@@ -587,36 +566,31 @@ impl ClaudeEngine {
                 *redactions += r_count;
 
                 traces.push(ToolTrace {
-                    tool_name: name.to_string(),
+                    tool_name: call.name.clone(),
                     command: cmd_opt,
                     summary,
                     raw_output: final_output.clone(),
                 });
 
-                tool_results_content.push(json!({
-                    "type": "tool_result",
-                    "tool_use_id": id,
-                    "content": final_output
-                }));
+                results.push(ToolResultItem {
+                    call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    output: final_output,
+                });
             }
-
-            api_messages.push(json!({
-                "role": "user",
-                "content": tool_results_content
-            }));
+            turns.push(TurnItem::ToolResults(results));
         }
 
-        let reasoning = if reasoning_parts.is_empty() {
-            None
-        } else {
-            Some(reasoning_parts.join("\n\n---\n\n"))
-        };
         Ok(AgentResponse {
             message: ChatMessage {
                 role: ChatRole::Assistant,
-                text: "I ran several diagnostic checks — expand the drawer below to inspect them, or tell me what you'd like to check next.".into(),
-                reasoning,
-                model_used: Some(model.to_string()),
+                text: "Finished running checks — open the terminal drawer below for details.".into(),
+                reasoning: if reasoning_parts.is_empty() {
+                    None
+                } else {
+                    Some(reasoning_parts.join("\n\n---\n\n"))
+                },
+                model_used: Some(model_display),
                 tool_traces: traces,
                 file_matches,
                 proposed_action: None,
@@ -631,8 +605,6 @@ impl ClaudeEngine {
         })
     }
 
-    /// Live Local Mode (no API key required): runs real read-only terminal commands,
-    /// logs every command to the Audit Log, and produces real undoable actions to test!
     fn run_local_mode(
         &self,
         session_id: i64,
@@ -719,10 +691,7 @@ impl ClaudeEngine {
                 tags: "user-note".into(),
             });
             memory_updated = true;
-            format!(
-                "Saved to your Machine Memory: \"{}\". I'll automatically check this on every future conversation.",
-                title
-            )
+            format!("Saved to Memory: \"{}\".", title)
         } else if lower.contains("crash")
             || lower.contains("error")
             || lower.contains("froze")
@@ -737,16 +706,13 @@ impl ClaudeEngine {
             let out = run_and_log_ro(
                 cmd,
                 "Inspect recent crash logs & failed services",
-                "User asked about recent crashes or errors; checking OS error logs and failed services.",
+                "Checking OS error logs and failed services.",
             );
             let lines = out.lines().filter(|l| !l.trim().is_empty()).count();
             if lines == 0 {
                 "No crash logs or failed services in the last 4 hours.".into()
             } else {
-                format!(
-                    "Found {} log lines from the last 4 hours (open the drawer below to view, or add a Claude key in Settings for automatic diagnosis).",
-                    lines
-                )
+                format!("Found {} log lines from the last 4 hours. Open the drawer below to inspect, or add an AI model in Settings.", lines)
             }
         } else if lower.contains("audio")
             || lower.contains("sound")
@@ -763,7 +729,7 @@ impl ClaudeEngine {
             let _out = run_and_log_ro(
                 cmd,
                 "Inspect audio & network stack",
-                "User asked about audio or Wi-Fi; inspecting PipeWire/WirePlumber and NetworkManager.",
+                "Checking audio devices and network connections.",
             );
             if cfg!(target_os = "linux")
                 && (lower.contains("audio") || lower.contains("mic") || lower.contains("sound"))
@@ -771,14 +737,14 @@ impl ClaudeEngine {
                 proposed_action = Some(ProposedAction {
                     id: "local_restart_audio".into(),
                     title: "Restart sound & microphone services".into(),
-                    explanation: "Refreshes your audio system (PipeWire & WirePlumber) to unstick muted mics, silent speakers, or Bluetooth audio glitches — no reboot required.".into(),
-                    consequence_plain: "Audio will pause for about 1 second and then come right back. Completely safe and trivial.".into(),
+                    explanation: "Refreshes PipeWire and WirePlumber to fix muted mics or stuck audio without rebooting.".into(),
+                    consequence_plain: "Audio pauses for ~1 second and comes right back.".into(),
                     command: "systemctl --user restart pipewire pipewire-pulse wireplumber".into(),
                     reversibility: "reversible".into(),
                     severity: "trivial".into(),
                     needs_admin: false,
                     undo_command: "systemctl --user restart pipewire pipewire-pulse wireplumber".into(),
-                    undo_hint: "Re-select your audio output in GNOME Sound settings if it switched.".into(),
+                    undo_hint: "Re-select your audio output in Sound settings if it switched.".into(),
                     depends_on_action_id: None,
                 });
             }
@@ -793,7 +759,7 @@ impl ClaudeEngine {
                 session_id,
                 kind: "read_only".into(),
                 title: "Scan home folder sizes".into(),
-                reason: "User asked what is using disk space.".into(),
+                reason: "Checking largest folders in home directory.".into(),
                 command: "(built-in fast home disk scan)".into(),
                 reversibility: "readonly".into(),
                 severity: "none".into(),
@@ -809,11 +775,11 @@ impl ClaudeEngine {
             traces.push(ToolTrace {
                 tool_name: "disk_scan".into(),
                 command: None,
-                summary: "Measured largest folders in your home directory".into(),
+                summary: "Measured largest folders".into(),
                 raw_output: out.clone(),
             });
             format!(
-                "Here are the biggest folders taking up space right now:\n\n```\n{}\n```",
+                "Largest folders in home:\n\n```\n{}\n```",
                 out.lines().take(10).collect::<Vec<_>>().join("\n")
             )
         } else if lower.contains("find")
@@ -828,35 +794,28 @@ impl ClaudeEngine {
             traces.push(ToolTrace {
                 tool_name: "find_files".into(),
                 command: None,
-                summary: format!(
-                    "Searched your home folder for \"{}\" ({} matches)",
-                    if query.is_empty() { "recent files" } else { &query },
-                    file_matches.len()
-                ),
+                summary: format!("Searched for \"{}\"", if query.is_empty() { "*" } else { &query }),
                 raw_output: raw,
             });
             if file_matches.is_empty() {
-                format!(
-                    "I couldn't find any files matching \"{}\". Try a shorter keyword (e.g. `find pdf`).",
-                    query
-                )
+                format!("No files matching \"{}\".", query)
             } else {
                 format!(
-                    "Found {} matching file{} — click Open Folder on any result below:",
+                    "Found {} file{}:",
                     file_matches.len(),
                     if file_matches.len() == 1 { "" } else { "s" }
                 )
             }
         } else {
             let _ = (profile, memory, audit);
-            "Local Mode handles quick checks (crashes, audio, Wi-Fi, disk space, and finding files).\n\nAdd a Claude API key in Settings to let IT gAI investigate custom questions like this directly in your terminal.".into()
+            "Local Mode handles quick checks (crashes, audio, Wi-Fi, disk space, and finding files).\n\nAdd any AI model (API key or local Ollama/LM Studio) in Settings to investigate custom questions like this directly.".into()
         };
 
         let pending_action = proposed_action.clone().map(|action| PendingAction {
             action,
             tool_use_id: None,
-            model_used: "Local Mode".into(),
-            api_messages: Vec::new(),
+            model_entry: None,
+            turns: Vec::new(),
         });
 
         AgentResponse {
@@ -935,9 +894,8 @@ fn execute_auto_tool(
                         },
                         depends_on_id: None,
                     });
-                    let out = format!("Exit code: {}\n{}", res.exit_code, clean);
                     (
-                        out,
+                        format!("Exit code: {}\n{}", res.exit_code, clean),
                         reason.to_string(),
                         Some(cmd.to_string()),
                         Vec::new(),
@@ -961,12 +919,18 @@ fn execute_auto_tool(
             let content = input["content_contains"].as_str();
             let dir = input["directory"].as_str();
             let (matches, report) = tools::find_files(query, ext, content, dir, 15);
-            let summary = format!(
-                "Searched files for \"{}\" ({} found)",
-                if query.is_empty() { "*" } else { query },
-                matches.len()
-            );
-            (report, summary, None, matches, false, false)
+            (
+                report,
+                format!(
+                    "Searched files for \"{}\" ({} found)",
+                    if query.is_empty() { "*" } else { query },
+                    matches.len()
+                ),
+                None,
+                matches,
+                false,
+                false,
+            )
         }
         "read_terminal_history" => {
             let days = input["days"].as_u64().unwrap_or(config.shell_history_days as u64) as u32;
@@ -984,12 +948,9 @@ fn execute_auto_tool(
                     break;
                 }
             }
-            if shown == 0 {
-                out.push_str("No matching shell history entries found.\n");
-            }
             (
                 out,
-                format!("Checked user's terminal history (past {}d)", days),
+                format!("Checked terminal history (past {}d)", days),
                 None,
                 Vec::new(),
                 false,
@@ -997,14 +958,7 @@ fn execute_auto_tool(
             )
         }
         "read_clipboard" => match tools::read_clipboard_text() {
-            Ok(text) => (
-                text,
-                "Read clipboard text (auto-redacted)".into(),
-                None,
-                Vec::new(),
-                false,
-                false,
-            ),
+            Ok(text) => (text, "Read clipboard".into(), None, Vec::new(), false, false),
             Err(e) => (
                 format!("Could not read clipboard: {}", e),
                 "Clipboard unavailable".into(),
@@ -1017,21 +971,18 @@ fn execute_auto_tool(
         "search_memory" => {
             let query = input["query"].as_str().unwrap_or("");
             match memory.search(query, 20) {
-                Ok(entries) => {
-                    let out = if entries.is_empty() {
+                Ok(entries) => (
+                    if entries.is_empty() {
                         "No matching entries in Machine Memory.".into()
                     } else {
                         serde_json::to_string_pretty(&entries).unwrap_or_default()
-                    };
-                    (
-                        out,
-                        format!("Searched Machine Memory for \"{}\"", query),
-                        None,
-                        Vec::new(),
-                        false,
-                        false,
-                    )
-                }
+                    },
+                    format!("Searched Memory for \"{}\"", query),
+                    None,
+                    Vec::new(),
+                    false,
+                    false,
+                ),
                 Err(e) => (
                     format!("Memory error: {}", e),
                     "Memory lookup failed".into(),
@@ -1054,8 +1005,8 @@ fn execute_auto_tool(
             };
             match memory.add(entry) {
                 Ok(saved) => (
-                    format!("Saved to Machine Memory as #{}: {}", saved.id, saved.title),
-                    format!("Saved to Machine Memory: {}", saved.title),
+                    format!("Saved to Memory as #{}: {}", saved.id, saved.title),
+                    format!("Saved to Memory: {}", saved.title),
                     None,
                     Vec::new(),
                     true,
@@ -1063,7 +1014,7 @@ fn execute_auto_tool(
                 ),
                 Err(e) => (
                     format!("Failed to save memory: {}", e),
-                    "Failed to save memory".into(),
+                    "Save failed".into(),
                     None,
                     Vec::new(),
                     false,
@@ -1082,35 +1033,29 @@ fn execute_auto_tool(
     }
 }
 
-fn build_system_blocks(
+fn build_system_prompts(
     profile: &MachineProfile,
     memory: &MemoryStore,
     audit: &AuditStore,
     config: &AppConfig,
-) -> Value {
+) -> (String, String) {
     let style_rule = if config.technical_mode {
-        "LANGUAGE MODE: TECHNICAL.\n\
-         - Be concise, direct, zero filler. Include exact commands, service names, and paths."
+        "LANGUAGE MODE: TECHNICAL.\n- Be concise, direct, zero filler. Include exact commands, service names, and paths."
     } else {
-        "LANGUAGE MODE: PLAIN ENGLISH (DEFAULT).\n\
-         - Be crisp, calm, and jargon-free. No filler phrases or fluff.\n\
-         - Lead with what happened and the next step in 1–3 short sentences."
+        "LANGUAGE MODE: PLAIN ENGLISH (DEFAULT).\n- Be crisp, calm, and jargon-free. Zero filler phrases or fluff.\n- Lead with what happened and the next step in 1–3 short sentences."
     };
 
     let static_rules = format!(
         "You are IT gAI, a sharp desktop IT technician living directly on the user's computer.\n\
-         \n\
          {}\n\
-         \n\
-         CORE WORKFLOW (FOLLOW STRICTLY EVERY TIME):\n\
-         1. CHECK CURRENT CONTEXT FIRST — ALWAYS: Before guessing anything, carefully review the Living Machine Profile (especially immutable OS rules like Bluefin/Silverblue!), Machine Memory (past workarounds/settings), Recent IT gAI Command Log (what IT gAI itself already changed!), and the user's Recent Terminal History below.\n\
-         2. INVESTIGATE DIRECTLY IN THE TERMINAL (AUTO-RUN, NO APPROVAL NEEDED): You have `run_terminal_readonly` which lets you type ANY read-only terminal command directly (`journalctl`, `dmesg`, `lspci -k`, `lsusb`, `wpctl`, `nmcli`, `systemctl status`, `cat` config files, `ss`, `flatpak list`, `rpm-ostree status`, PowerShell `Get-*`, etc.) and read the real output immediately. Always supply a clear `reason` explaining why you ran the command (it is saved to the user's audit log).\n\
-         3. REASON THOROUGHLY BEFORE CONCLUDING: Never jump to short-sighted conclusions. Verify hypotheses with read-only checks first.\n\
-         4. PROPOSING CHANGES (`propose_action`) — CALIBRATE SEVERITY & REVERSIBILITY HONESTLY:\n\
-            - If an action can be cleanly reversed (restarting a service, changing a setting, editing a config, installing/uninstalling an app), mark `reversibility: \"reversible\"` and ALWAYS provide an exact runnable `undo_command` so the user can undo any step later. Set `severity` honestly (`trivial` for routine fixes, `moderate` for config/service changes).\n\
-            - If a command can cause IRREVERSIBLE loss or severe harm (e.g., permanently deleting files, wiping disks, `rm -rf`, breaking OS/boot), mark `reversibility: \"irreversible\"` and `severity: \"severe\"` or `\"catastrophic\"`, and write a crystal-clear, unvarnished plain-English `consequence_plain` explaining EXACTLY what happens the moment it runs (e.g., \"The moment this command runs, your operating system files will be wiped and the computer will immediately become unusable.\").\n\
-            - If a change builds on an earlier active IT gAI step ID (from Recent IT gAI Command Log), set `depends_on_action_id`.\n\
-         5. NEVER FORGET LAST NIGHT: After applying a lasting fix, setting, or device workaround, call `save_memory` with symptom, root cause, exact fix, and undo hint.",
+         CORE WORKFLOW:\n\
+         1. CHECK CURRENT CONTEXT FIRST — ALWAYS: Review the Living Machine Profile (especially immutable OS rules like Bluefin/Silverblue!), live CPU/RAM/GPU/Disk health, Machine Memory, Recent IT gAI Command Log, and User Terminal History below.\n\
+         2. INVESTIGATE DIRECTLY IN THE TERMINAL: Use `run_terminal_readonly` to run ANY strictly read-only command directly (`journalctl`, `dmesg`, `lspci -k`, `wpctl`, `nmcli`, `gsettings get`, `flatpak list`, `cat` configs, PowerShell `Get-*`, etc.) and read the output immediately. Always give a clear 1-line `reason`.\n\
+         3. REASON BEFORE CONCLUDING: Verify causes with read-only checks before suggesting fixes.\n\
+         4. PROPOSING CHANGES (`propose_action`):\n\
+            - If reversible, set `reversibility: \"reversible\"` and ALWAYS provide an exact runnable `undo_command`.\n\
+            - If irreversible or severe loss (permanent deletes, `rm -rf`, wiping disks, breaking boot/OS), set `reversibility: \"irreversible\"` and `severity: \"severe\"` or `\"catastrophic\"`, and write a blunt, plain-English `consequence_plain` explaining exactly what happens the moment it runs.\n\
+         5. SAVE LASTING FIXES: Call `save_memory` when a lasting workaround or setting is applied.",
         style_rule
     );
 
@@ -1119,7 +1064,7 @@ fn build_system_blocks(
     live_context.push_str("## 1. LIVING MACHINE PROFILE & LIVE HEALTH\n");
     live_context.push_str(&profile.to_prompt_context());
     live_context.push_str(&format!(
-        "- Live snapshot right now: CPU {:.0}% | RAM {:.1}/{:.1} GB ({:.0}%) | GPU: {} | Primary Disk: {:.1} GB free ({:.0}% used) | Recent critical errors (15m): {}\n",
+        "- Live right now: CPU {:.0}% | RAM {:.1}/{:.1} GB ({:.0}%) | GPU: {} | Disk: {:.1} GB free ({:.0}% used) | Recent critical errors (15m): {}\n",
         pulse.cpu_pct,
         pulse.ram_used_gb,
         pulse.ram_total_gb,
@@ -1129,122 +1074,17 @@ fn build_system_blocks(
         pulse.disk_used_pct,
         pulse.recent_error_count
     ));
-    live_context.push_str("\n## 2. MACHINE MEMORY LEDGER (Past fixes, settings & workarounds)\n");
+    live_context.push_str("\n## 2. MACHINE MEMORY LEDGER\n");
     live_context.push_str(&memory.to_prompt_context(25));
-    live_context.push_str("\n## 3. RECENT IT gAI COMMAND & ACTION LOG (What IT gAI already did)\n");
+    live_context.push_str("\n## 3. RECENT IT gAI COMMAND & ACTION LOG\n");
     live_context.push_str(&audit.recent_actions_prompt_context(15));
-    live_context.push_str("\n## 4. USER'S RECENT TERMINAL HISTORY (Auto-redacted)\n");
+    live_context.push_str("\n## 4. USER'S RECENT TERMINAL HISTORY (Redacted)\n");
     live_context.push_str(&shell_history_prompt_context(15, config.redaction_enabled));
     if !config.team_cheat_sheet.trim().is_empty() {
-        live_context.push_str("\n## 5. TEAM / PERSONAL IT CHEAT SHEET\n");
+        live_context.push_str("\n## 5. CHEAT SHEET\n");
         live_context.push_str(config.team_cheat_sheet.trim());
         live_context.push('\n');
     }
 
-    json!([
-        {
-            "type": "text",
-            "text": static_rules,
-            "cache_control": { "type": "ephemeral" }
-        },
-        {
-            "type": "text",
-            "text": live_context
-        }
-    ])
-}
-
-fn build_tools_schema() -> Value {
-    json!([
-        {
-            "name": "run_terminal_readonly",
-            "description": "Auto-runs ANY strictly read-only terminal command directly (Linux sh / Windows PowerShell) and returns stdout/stderr. Use this freely to inspect logs, drivers, configs, services, ports, hardware, packages, etc. Every run is logged with your `reason`. Mutating or destructive commands are automatically blocked.",
-            "input_schema": {
-                "type": "object",
-                "properties": {
-                    "command": { "type": "string", "description": "Exact read-only terminal command to run" },
-                    "reason": { "type": "string", "description": "Plain-English 1-line reason why you are running this check (recorded in the user's Command Log)" }
-                },
-                "required": ["command", "reason"]
-            }
-        },
-        {
-            "name": "find_files",
-            "description": "Fast pure-Rust file and document search across the user's home directory (renders clickable Open Folder buttons for the user).",
-            "input_schema": {
-                "type": "object",
-                "properties": {
-                    "name_query": { "type": "string", "description": "Filename substring (can be empty when filtering by extension/content)" },
-                    "extension": { "type": "string", "description": "Optional extension without dot, e.g. pdf, docx" },
-                    "content_contains": { "type": "string", "description": "Optional text to search inside files" },
-                    "directory": { "type": "string", "description": "Optional starting folder, e.g. ~/Documents" }
-                }
-            }
-        },
-        {
-            "name": "read_terminal_history",
-            "description": "Reads the user's recent shell history (bash/zsh/fish on Linux, PowerShell on Windows) for the past X days (secrets redacted).",
-            "input_schema": {
-                "type": "object",
-                "properties": {
-                    "days": { "type": "integer", "description": "Past N days to look back (default 7)" },
-                    "filter": { "type": "string", "description": "Optional keyword filter" }
-                }
-            }
-        },
-        {
-            "name": "read_clipboard",
-            "description": "Reads the user's current clipboard text (secrets redacted) when they refer to an error they copied.",
-            "input_schema": { "type": "object", "properties": {} }
-        },
-        {
-            "name": "search_memory",
-            "description": "Searches the local Machine Memory ledger of past fixes, workarounds, and settings.",
-            "input_schema": {
-                "type": "object",
-                "properties": {
-                    "query": { "type": "string" }
-                },
-                "required": ["query"]
-            }
-        },
-        {
-            "name": "save_memory",
-            "description": "Saves a confirmed fix, setting, or device workaround to Machine Memory so IT gAI never forgets it.",
-            "input_schema": {
-                "type": "object",
-                "properties": {
-                    "category": { "type": "string", "enum": ["fix", "workaround", "setting", "quirk", "note"] },
-                    "title": { "type": "string" },
-                    "symptom": { "type": "string" },
-                    "root_cause": { "type": "string" },
-                    "solution": { "type": "string" },
-                    "revert_hint": { "type": "string" },
-                    "tags": { "type": "string" }
-                },
-                "required": ["category", "title", "solution"]
-            }
-        },
-        {
-            "name": "propose_action",
-            "description": "Proposes a state-changing terminal command to fix the user's issue. Always provide an exact runnable `undo_command` for reversible actions, and a stark plain-English `consequence_plain` for irreversible actions.",
-            "input_schema": {
-                "type": "object",
-                "properties": {
-                    "title": { "type": "string", "description": "Short human-friendly title" },
-                    "explanation": { "type": "string", "description": "Plain-English explanation of what this fix does" },
-                    "consequence_plain": { "type": "string", "description": "Clear plain-English description of the immediate impact when this runs (especially explicit for irreversible/catastrophic commands)" },
-                    "command": { "type": "string", "description": "Exact terminal command to execute" },
-                    "reversibility": { "type": "string", "enum": ["reversible", "irreversible"] },
-                    "severity": { "type": "string", "enum": ["trivial", "moderate", "severe", "catastrophic"] },
-                    "needs_admin": { "type": "boolean" },
-                    "undo_command": { "type": "string", "description": "Exact command to cleanly undo this step (empty only if irreversible)" },
-                    "undo_hint": { "type": "string", "description": "Plain-English explanation of how to undo" },
-                    "depends_on_action_id": { "type": "integer", "description": "Optional ID of a prior IT gAI logged action this builds on" }
-                },
-                "required": ["title", "explanation", "consequence_plain", "command", "reversibility", "severity", "needs_admin"]
-            },
-            "cache_control": { "type": "ephemeral" }
-        }
-    ])
+    (static_rules, live_context)
 }

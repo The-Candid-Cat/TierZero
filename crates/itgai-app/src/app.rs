@@ -2,11 +2,12 @@ use crate::theme;
 use egui::{Color32, CornerRadius, Margin, RichText, ScrollArea, Stroke, Vec2, ViewportCommand};
 use itgai_core::memory::NewMemoryEntry;
 use itgai_core::{
-    execute_approved_action, load_shell_history, open_path_in_file_manager, read_clipboard_text,
-    redact_secrets, AgentResponse, AppConfig, AuditStore, ChatMessage, ChatRole, ClaudeEngine,
-    CommandLogEntry, ConversationSummary, CostTracker, HealthPulse, MachineProfile, MemoryEntry,
-    MemoryStore, ModelMode, NewCommandLog, PendingAction, ShellHistoryReport, UndoPlan,
-    UndoRunReport,
+    detect_provider_from_key, discover_local_models, execute_approved_action, fetch_gemini_models,
+    load_shell_history, open_path_in_file_manager, read_clipboard_text, redact_secrets,
+    AgentResponse, AppConfig, AuditStore, ChatMessage, ChatRole, ClaudeEngine, CommandLogEntry,
+    ConversationSummary, CostTracker, HealthPulse, LocalDiscoveryResult, MachineProfile,
+    MemoryEntry, MemoryStore, ModelEntry, NewCommandLog, PendingAction, ProviderKind, RoutingRole,
+    ShellHistoryReport, UndoPlan, UndoRunReport,
 };
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
@@ -28,11 +29,19 @@ enum LogsSubTab {
     ShellHistory,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AddModelTab {
+    ApiKey,
+    Local,
+}
+
 enum WorkerEvent {
     AgentDone(Result<AgentResponse, String>),
     UndoDone(Result<UndoRunReport, String>),
     ProfileRefreshed(MachineProfile),
     PulseUpdate(HealthPulse),
+    LocalScanDone(LocalDiscoveryResult),
+    RemoteModelsFetched(Vec<String>),
 }
 
 pub struct ItGaiApp {
@@ -71,7 +80,21 @@ pub struct ItGaiApp {
     thinking_label: String,
     cost: CostTracker,
     toast: Option<String>,
+
+    // Add Model form state (supports adding many models!)
+    add_model_tab: AddModelTab,
+    new_api_name: String,
+    new_api_key: String,
+    new_api_model: String,
     show_api_key: bool,
+    fetched_remote_models: Vec<String>,
+
+    new_local_name: String,
+    new_local_url: String,
+    new_local_model: String,
+    local_scan_status: String,
+    discovered_local_models: Vec<String>,
+    is_scanning_local: bool,
 
     pulse: HealthPulse,
     tx: Sender<WorkerEvent>,
@@ -153,7 +176,18 @@ impl ItGaiApp {
             thinking_label: String::new(),
             cost: CostTracker::default(),
             toast: None,
+            add_model_tab: AddModelTab::ApiKey,
+            new_api_name: String::new(),
+            new_api_key: String::new(),
+            new_api_model: String::new(),
             show_api_key: false,
+            fetched_remote_models: Vec::new(),
+            new_local_name: String::new(),
+            new_local_url: "default".into(),
+            new_local_model: String::new(),
+            local_scan_status: String::new(),
+            discovered_local_models: Vec::new(),
+            is_scanning_local: false,
             pulse: initial_pulse,
             tx,
             rx,
@@ -224,7 +258,7 @@ impl ItGaiApp {
         });
         self.pending_action = None;
         self.is_thinking = true;
-        self.thinking_label = if self.config.has_api_key() {
+        self.thinking_label = if self.config.has_any_model() {
             "Investigating…".into()
         } else {
             "Checking…".into()
@@ -411,6 +445,24 @@ impl ItGaiApp {
                     self.profile = p;
                     self.toast = Some("Profile updated".into());
                 }
+                WorkerEvent::LocalScanDone(res) => {
+                    self.is_scanning_local = false;
+                    self.local_scan_status = res.status;
+                    self.discovered_local_models = res.models;
+                    if self.new_local_model.trim().is_empty() {
+                        if let Some(first) = self.discovered_local_models.first() {
+                            self.new_local_model = first.clone();
+                        }
+                    }
+                }
+                WorkerEvent::RemoteModelsFetched(models) => {
+                    self.fetched_remote_models = models;
+                    if let Some(first) = self.fetched_remote_models.first() {
+                        if self.new_api_model.trim().is_empty() {
+                            self.new_api_model = first.clone();
+                        }
+                    }
+                }
                 WorkerEvent::UndoDone(res) => {
                     self.is_thinking = false;
                     self.thinking_label.clear();
@@ -436,9 +488,6 @@ impl ItGaiApp {
                         Ok(agent_resp) => {
                             self.cost.input_tokens += agent_resp.cost_delta.input_tokens;
                             self.cost.output_tokens += agent_resp.cost_delta.output_tokens;
-                            self.cost.cache_read_tokens += agent_resp.cost_delta.cache_read_tokens;
-                            self.cost.cache_write_tokens +=
-                                agent_resp.cost_delta.cache_write_tokens;
                             self.cost.estimated_usd += agent_resp.cost_delta.estimated_usd;
                             self.pending_action = agent_resp.pending_action;
 
@@ -561,9 +610,11 @@ impl ItGaiApp {
                     .color(theme::TEXT_PRIMARY),
             );
 
-            if self.config.has_api_key() {
+            if self.config.has_any_model() {
                 if self.cost.estimated_usd > 0.0 {
                     theme::badge(ui, &self.cost.display_cents(), theme::ACCENT, theme::ACCENT_SOFT);
+                } else if let Some(primary) = self.config.resolve_model(RoutingRole::ReasoningAndFixes) {
+                    theme::badge(ui, &primary.name, theme::ACCENT, theme::ACCENT_SOFT);
                 }
             } else {
                 theme::badge(ui, "Local", theme::AMBER, theme::AMBER_SOFT);
@@ -825,10 +876,10 @@ impl ItGaiApp {
                         RichText::new(format!(
                             "{} · {}",
                             self.profile.os_name,
-                            if self.config.has_api_key() {
-                                "Claude ready"
+                            if let Some(m) = self.config.resolve_model(RoutingRole::ReasoningAndFixes) {
+                                format!("{} ready", m.name)
                             } else {
-                                "Local Mode"
+                                "Local Mode".into()
                             }
                         ))
                         .size(12.5)
@@ -861,10 +912,10 @@ impl ItGaiApp {
                         }
                     });
 
-                    if !self.config.has_api_key() {
+                    if !self.config.has_any_model() {
                         ui.add_space(18.0);
                         let key_btn = egui::Button::new(
-                            RichText::new("Add Claude API key →")
+                            RichText::new("Add an AI model (API key or Local AI) →")
                                 .size(12.0)
                                 .color(theme::ACCENT),
                         )
@@ -1950,49 +2001,423 @@ impl ItGaiApp {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
 
+                // 1. Saved Models List
                 theme::card_frame(theme::BG_CARD).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(RichText::new("Claude API Key").strong().size(13.5));
+                    ui.label(
+                        RichText::new(format!("Saved Models ({})", self.config.models.len()))
+                            .strong()
+                            .size(13.5),
+                    );
                     ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        let w = (ui.available_width() - 68.0).max(120.0);
-                        theme::input_frame().show(ui, |ui| {
-                            ui.set_width(w - 24.0);
-                            theme::clean_text_edit(
-                                ui,
-                                "api_key_input",
-                                &mut self.config.anthropic_api_key,
-                                "sk-ant-api03-…",
-                                None,
-                                !self.show_api_key,
-                            );
-                        });
-                        if ui
-                            .button(if self.show_api_key { "Hide" } else { "Show" })
-                            .clicked()
-                        {
-                            self.show_api_key = !self.show_api_key;
+
+                    if self.config.models.is_empty() {
+                        ui.label(
+                            RichText::new("No models added yet — add an API key or local model below.")
+                                .size(12.0)
+                                .color(theme::TEXT_MUTED),
+                        );
+                    } else {
+                        let mut remove_id: Option<String> = None;
+                        for m in &self.config.models {
+                            egui::Frame::new()
+                                .fill(theme::BG_SURFACE)
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(10, 7))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.vertical(|ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(&m.name)
+                                                        .strong()
+                                                        .size(13.0)
+                                                        .color(theme::TEXT_PRIMARY),
+                                                );
+                                                theme::badge(
+                                                    ui,
+                                                    m.provider.label(),
+                                                    theme::ACCENT,
+                                                    theme::ACCENT_SOFT,
+                                                );
+                                            });
+                                            let detail = if m.is_local() {
+                                                format!("{} · {}", m.model_name, m.base_url)
+                                            } else {
+                                                m.model_name.clone()
+                                            };
+                                            ui.label(
+                                                RichText::new(detail)
+                                                    .size(11.5)
+                                                    .color(theme::TEXT_MUTED),
+                                            );
+                                        });
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui.small_button("Remove").clicked() {
+                                                    remove_id = Some(m.id.clone());
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                            ui.add_space(4.0);
                         }
-                    });
-                    ui.add_space(8.0);
-                    for mode in [ModelMode::Auto, ModelMode::Fast, ModelMode::Deep] {
-                        ui.radio_value(&mut self.config.model_mode, mode, mode.label());
-                    }
-                    ui.add_space(8.0);
-                    let save = egui::Button::new(
-                        RichText::new("Save").color(Color32::WHITE).strong(),
-                    )
-                    .fill(theme::ACCENT);
-                    if ui.add(save).clicked() {
-                        match self.config.save() {
-                            Ok(()) => self.toast = Some("Saved".into()),
-                            Err(e) => self.toast = Some(e.to_string()),
+                        if let Some(id) = remove_id {
+                            self.config.remove_model(&id);
+                            let _ = self.config.save();
+                            self.toast = Some("Model removed".into());
                         }
                     }
                 });
 
                 ui.add_space(10.0);
 
+                // 2. Add Model (API Key OR Local Model — supports adding many!)
+                theme::card_frame(theme::BG_CARD).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Add Model").strong().size(13.5));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if theme::header_pill(
+                                ui,
+                                "Local Model",
+                                self.add_model_tab == AddModelTab::Local,
+                                theme::ACCENT,
+                                theme::ACCENT_SOFT,
+                            )
+                            .clicked()
+                            {
+                                self.add_model_tab = AddModelTab::Local;
+                            }
+                            if theme::header_pill(
+                                ui,
+                                "API Key",
+                                self.add_model_tab == AddModelTab::ApiKey,
+                                theme::ACCENT,
+                                theme::ACCENT_SOFT,
+                            )
+                            .clicked()
+                            {
+                                self.add_model_tab = AddModelTab::ApiKey;
+                            }
+                        });
+                    });
+                    ui.add_space(8.0);
+
+                    match self.add_model_tab {
+                        AddModelTab::ApiKey => {
+                            theme::input_frame().show(ui, |ui| {
+                                theme::clean_text_edit(
+                                    ui,
+                                    "add_api_name",
+                                    &mut self.new_api_name,
+                                    "Name (e.g. Free Gemini, My Claude, GPT)",
+                                    None,
+                                    false,
+                                );
+                            });
+                            ui.add_space(6.0);
+
+                            ui.horizontal(|ui| {
+                                let w = (ui.available_width() - 68.0).max(120.0);
+                                theme::input_frame().show(ui, |ui| {
+                                    ui.set_width(w - 24.0);
+                                    let changed = theme::clean_text_edit(
+                                        ui,
+                                        "add_api_key",
+                                        &mut self.new_api_key,
+                                        "Paste any API key (Claude, Gemini, OpenAI, OpenRouter)",
+                                        None,
+                                        !self.show_api_key,
+                                    )
+                                    .changed();
+                                    if changed && !self.new_api_key.trim().is_empty() {
+                                        let (_, default_model) =
+                                            detect_provider_from_key(&self.new_api_key);
+                                        if self.new_api_model.trim().is_empty() {
+                                            self.new_api_model = default_model.to_string();
+                                        }
+                                    }
+                                });
+                                if ui
+                                    .button(if self.show_api_key { "Hide" } else { "Show" })
+                                    .clicked()
+                                {
+                                    self.show_api_key = !self.show_api_key;
+                                }
+                            });
+
+                            if !self.new_api_key.trim().is_empty() {
+                                let (prov, default_model) =
+                                    detect_provider_from_key(&self.new_api_key);
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    theme::badge(
+                                        ui,
+                                        &format!("Detected: {}", prov.label()),
+                                        theme::GREEN,
+                                        theme::GREEN_SOFT,
+                                    );
+                                    if prov == ProviderKind::Gemini {
+                                        if ui.small_button("Fetch models").clicked() {
+                                            let key = self.new_api_key.clone();
+                                            let tx = self.tx.clone();
+                                            let rctx = ctx.clone();
+                                            thread::spawn(move || {
+                                                let list = fetch_gemini_models(&key);
+                                                let _ =
+                                                    tx.send(WorkerEvent::RemoteModelsFetched(list));
+                                                rctx.request_repaint();
+                                            });
+                                        }
+                                    }
+                                    if self.new_api_model.trim().is_empty() {
+                                        self.new_api_model = default_model.to_string();
+                                    }
+                                });
+                            }
+
+                            ui.add_space(6.0);
+                            theme::input_frame().show(ui, |ui| {
+                                theme::clean_text_edit(
+                                    ui,
+                                    "add_api_model",
+                                    &mut self.new_api_model,
+                                    "Model ID (auto-filled from key, editable)",
+                                    None,
+                                    false,
+                                );
+                            });
+
+                            if !self.fetched_remote_models.is_empty() {
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    for m in self.fetched_remote_models.clone() {
+                                        if ui.small_button(&m).clicked() {
+                                            self.new_api_model = m;
+                                        }
+                                    }
+                                });
+                            }
+
+                            ui.add_space(8.0);
+                            let add_btn = egui::Button::new(
+                                RichText::new("+ Add Model")
+                                    .color(Color32::WHITE)
+                                    .strong(),
+                            )
+                            .fill(theme::ACCENT);
+                            if ui.add(add_btn).clicked() && !self.new_api_key.trim().is_empty() {
+                                let (prov, default_model) =
+                                    detect_provider_from_key(&self.new_api_key);
+                                let name = if self.new_api_name.trim().is_empty() {
+                                    prov.label().to_string()
+                                } else {
+                                    self.new_api_name.trim().to_string()
+                                };
+                                let model_name = if self.new_api_model.trim().is_empty() {
+                                    default_model.to_string()
+                                } else {
+                                    self.new_api_model.trim().to_string()
+                                };
+                                let entry = ModelEntry {
+                                    id: self.config.next_model_id(),
+                                    name: name.clone(),
+                                    provider: prov,
+                                    api_key: self.new_api_key.trim().to_string(),
+                                    base_url: String::new(),
+                                    model_name,
+                                };
+                                self.config.models.push(entry);
+                                let _ = self.config.save();
+                                self.new_api_name.clear();
+                                self.new_api_key.clear();
+                                self.new_api_model.clear();
+                                self.fetched_remote_models.clear();
+                                self.toast = Some(format!("Added {}", name));
+                            }
+                        }
+
+                        AddModelTab::Local => {
+                            theme::input_frame().show(ui, |ui| {
+                                theme::clean_text_edit(
+                                    ui,
+                                    "add_local_name",
+                                    &mut self.new_local_name,
+                                    "Name (e.g. Local Qwen, Laptop Llama)",
+                                    None,
+                                    false,
+                                );
+                            });
+                            ui.add_space(6.0);
+
+                            ui.horizontal(|ui| {
+                                let w = (ui.available_width() - 68.0).max(120.0);
+                                theme::input_frame().show(ui, |ui| {
+                                    ui.set_width(w - 24.0);
+                                    theme::clean_text_edit(
+                                        ui,
+                                        "add_local_url",
+                                        &mut self.new_local_url,
+                                        "default (leave as-is for Ollama / LM Studio)",
+                                        None,
+                                        false,
+                                    );
+                                });
+                                if ui
+                                    .add_enabled(!self.is_scanning_local, egui::Button::new("Scan"))
+                                    .clicked()
+                                {
+                                    self.is_scanning_local = true;
+                                    self.local_scan_status = "Scanning…".into();
+                                    let url = self.new_local_url.clone();
+                                    let tx = self.tx.clone();
+                                    let rctx = ctx.clone();
+                                    thread::spawn(move || {
+                                        let res = discover_local_models(&url);
+                                        let _ = tx.send(WorkerEvent::LocalScanDone(res));
+                                        rctx.request_repaint();
+                                    });
+                                }
+                            });
+                            ui.label(
+                                RichText::new("Leave as `default` unless you changed Ollama / LM Studio settings.")
+                                    .size(11.0)
+                                    .color(theme::TEXT_MUTED),
+                            );
+
+                            if !self.local_scan_status.is_empty() {
+                                ui.add_space(3.0);
+                                ui.label(
+                                    RichText::new(&self.local_scan_status)
+                                        .size(11.5)
+                                        .color(theme::ACCENT),
+                                );
+                            }
+
+                            if !self.discovered_local_models.is_empty() {
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    for m in self.discovered_local_models.clone() {
+                                        if ui.small_button(&m).clicked() {
+                                            self.new_local_model = m;
+                                        }
+                                    }
+                                });
+                            }
+
+                            ui.add_space(6.0);
+                            theme::input_frame().show(ui, |ui| {
+                                theme::clean_text_edit(
+                                    ui,
+                                    "add_local_model",
+                                    &mut self.new_local_model,
+                                    "Model name (e.g. qwen2.5:7b, llama3.2)",
+                                    None,
+                                    false,
+                                );
+                            });
+
+                            ui.add_space(8.0);
+                            let add_btn = egui::Button::new(
+                                RichText::new("+ Add Local Model")
+                                    .color(Color32::WHITE)
+                                    .strong(),
+                            )
+                            .fill(theme::ACCENT);
+                            if ui.add(add_btn).clicked() && !self.new_local_model.trim().is_empty()
+                            {
+                                let model_name = self.new_local_model.trim().to_string();
+                                let name = if self.new_local_name.trim().is_empty() {
+                                    model_name.clone()
+                                } else {
+                                    self.new_local_name.trim().to_string()
+                                };
+                                let url = if self.new_local_url.trim().is_empty() {
+                                    "default".into()
+                                } else {
+                                    self.new_local_url.trim().to_string()
+                                };
+                                let entry = ModelEntry {
+                                    id: self.config.next_model_id(),
+                                    name: name.clone(),
+                                    provider: ProviderKind::LocalOpenAi,
+                                    api_key: String::new(),
+                                    base_url: url,
+                                    model_name,
+                                };
+                                self.config.models.push(entry);
+                                let _ = self.config.save();
+                                self.new_local_name.clear();
+                                self.new_local_model.clear();
+                                self.toast = Some(format!("Added {}", name));
+                            }
+                        }
+                    }
+                });
+
+                // 3. Model Routing (assign any saved model to each task role!)
+                if !self.config.models.is_empty() {
+                    ui.add_space(10.0);
+                    theme::card_frame(theme::BG_CARD).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new("Model Routing").strong().size(13.5));
+                        ui.add_space(6.0);
+
+                        let models_snapshot = self.config.models.clone();
+                        let mut changed = false;
+
+                        changed |= render_model_picker(
+                            ui,
+                            "route_ro",
+                            "Read-only checks",
+                            &mut self.config.routing.readonly_model_id,
+                            &models_snapshot,
+                        );
+                        changed |= render_model_picker(
+                            ui,
+                            "route_reason",
+                            "Reasoning & reversible fixes",
+                            &mut self.config.routing.reasoning_model_id,
+                            &models_snapshot,
+                        );
+                        changed |= render_model_picker(
+                            ui,
+                            "route_irrev",
+                            "Irreversible safety review",
+                            &mut self.config.routing.irreversible_review_model_id,
+                            &models_snapshot,
+                        );
+                        changed |= render_model_picker(
+                            ui,
+                            "route_sum",
+                            "Post-task memory summary",
+                            &mut self.config.routing.summary_model_id,
+                            &models_snapshot,
+                        );
+
+                        ui.add_space(4.0);
+                        if ui
+                            .checkbox(
+                                &mut self.config.routing.auto_fallback,
+                                "Auto-fallback if a model is offline",
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+
+                        if changed {
+                            let _ = self.config.save();
+                        }
+                    });
+                }
+
+                ui.add_space(10.0);
+
+                // 4. Behavior & Safety
                 theme::card_frame(theme::BG_CARD).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.label(RichText::new("Behavior").strong().size(13.5));
@@ -2118,6 +2543,45 @@ impl eframe::App for ItGaiApp {
                 ActiveTab::Settings => self.render_settings_tab(ctx, ui),
             });
     }
+}
+
+fn render_model_picker(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    label: &str,
+    selected_id: &mut String,
+    models: &[ModelEntry],
+) -> bool {
+    let mut changed = false;
+    let selected_label = models
+        .iter()
+        .find(|m| &m.id == selected_id)
+        .map(|m| m.name.as_str())
+        .unwrap_or_else(|| {
+            models
+                .first()
+                .map(|m| m.name.as_str())
+                .unwrap_or("Default")
+        });
+
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(12.5).color(theme::TEXT_SECONDARY));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            egui::ComboBox::from_id_salt(id_salt)
+                .selected_text(selected_label)
+                .width(155.0)
+                .show_ui(ui, |ui| {
+                    for m in models {
+                        let txt = format!("{} ({})", m.name, m.provider.label());
+                        if ui.selectable_value(selected_id, m.id.clone(), txt).changed() {
+                            changed = true;
+                        }
+                    }
+                });
+        });
+    });
+    ui.add_space(4.0);
+    changed
 }
 
 fn render_formatted_text(ui: &mut egui::Ui, text: &str) {

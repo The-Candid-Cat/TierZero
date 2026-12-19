@@ -1,8 +1,10 @@
 pub mod audit;
 pub mod claude;
 pub mod config;
+pub mod local_models;
 pub mod memory;
 pub mod profile;
+pub mod providers;
 pub mod redact;
 pub mod shell_history;
 pub mod tools;
@@ -14,7 +16,10 @@ pub use audit::{
 pub use claude::{
     AgentResponse, ChatMessage, ChatRole, ClaudeEngine, CostTracker, PendingAction, ToolTrace,
 };
-pub use config::{AppConfig, ModelMode};
+pub use config::{
+    detect_provider_from_key, AppConfig, ModelEntry, ModelRouting, ProviderKind, RoutingRole,
+};
+pub use local_models::{discover_local_models, fetch_gemini_models, LocalDiscoveryResult};
 pub use memory::{MemoryEntry, MemoryStore};
 pub use profile::MachineProfile;
 pub use redact::redact_secrets;
