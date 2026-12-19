@@ -147,6 +147,23 @@ pub fn wrap_label(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>) {
     ui.add(egui::Label::new(text).wrap());
 }
 
+/// Strictly wraps monospace terminal output / long unbroken paths to `max_w` (breaks anywhere if a single token exceeds width).
+pub fn wrap_mono_label(ui: &mut egui::Ui, text: &str, size: f32, color: Color32) {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = ui.available_width().max(80.0);
+    job.wrap.break_anywhere = true;
+    job.append(
+        text,
+        0.0,
+        egui::TextFormat {
+            font_id: FontId::new(size, FontFamily::Monospace),
+            color,
+            ..Default::default()
+        },
+    );
+    ui.add(egui::Label::new(job).wrap());
+}
+
 pub fn card_frame(fill: Color32) -> egui::Frame {
     egui::Frame::new()
         .fill(fill)
@@ -423,8 +440,9 @@ pub fn command_box_editable(
         .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
-            let max_w = ui.available_width().max(100.0);
-            ui.set_max_width(max_w);
+            let inner_w = (ui.available_width() - 4.0).max(100.0);
+            ui.set_min_width(inner_w);
+            ui.set_max_width(inner_w);
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(if editable {
@@ -456,7 +474,7 @@ pub fn command_box_editable(
                             Color32::from_rgb(176, 212, 255)
                         })
                         .desired_rows(1)
-                        .desired_width(f32::INFINITY),
+                        .desired_width(inner_w),
                 );
             } else {
                 let mut immutable_copy = command.clone();
@@ -471,7 +489,7 @@ pub fn command_box_editable(
                             Color32::from_rgb(176, 212, 255)
                         })
                         .desired_rows(1)
-                        .desired_width(f32::INFINITY)
+                        .desired_width(inner_w)
                         .interactive(true),
                 );
             }

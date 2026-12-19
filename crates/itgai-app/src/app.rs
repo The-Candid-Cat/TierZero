@@ -87,6 +87,7 @@ pub struct ItGaiApp {
     messages: Vec<ChatMessage>,
     input_text: String,
     focus_command_bar: bool,
+    scroll_to_new_question: bool,
     pending_action: Option<PendingAction>,
     active_run_id: u64,
     is_thinking: bool,
@@ -201,6 +202,7 @@ impl ItGaiApp {
             messages: Vec::new(),
             input_text: String::new(),
             focus_command_bar: true,
+            scroll_to_new_question: false,
             pending_action: None,
             active_run_id: 0,
             is_thinking: false,
@@ -308,6 +310,8 @@ impl ItGaiApp {
         self.messages.push(ChatMessage {
             role: ChatRole::User,
             text: trimmed.clone(),
+            plain_text: None,
+            tech_text: None,
             reasoning: None,
             model_used: None,
             tool_traces: Vec::new(),
@@ -317,6 +321,7 @@ impl ItGaiApp {
             logged_action_id: None,
             redactions_count: 0,
         });
+        self.scroll_to_new_question = true;
         self.pending_action = None;
         self.active_run_id = self.active_run_id.wrapping_add(1);
         let run_id = self.active_run_id;
@@ -498,7 +503,9 @@ impl ItGaiApp {
             }
             self.messages.push(ChatMessage {
                 role: ChatRole::Assistant,
-                text,
+                text: text.clone(),
+                plain_text: Some(text.clone()),
+                tech_text: Some(text),
                 reasoning: None,
                 model_used: None,
                 tool_traces: Vec::new(),
@@ -684,9 +691,12 @@ impl ItGaiApp {
                             self.messages.push(agent_resp.message);
                         }
                         Err(err) => {
+                            let err_text = format!("Model error:\n\n```\n{}\n```", err);
                             self.messages.push(ChatMessage {
                                 role: ChatRole::Assistant,
-                                text: format!("Model error:\n\n```\n{}\n```", err),
+                                text: err_text.clone(),
+                                plain_text: Some(err_text.clone()),
+                                tech_text: Some(err_text),
                                 reasoning: None,
                                 model_used: Some("Error".into()),
                                 tool_traces: Vec::new(),
@@ -1287,7 +1297,13 @@ impl ItGaiApp {
         let mut approve_clicked = false;
         let mut cancel_clicked = false;
         let mut copy_toast: Option<String> = None;
-        let panel_w = ui.available_width().max(200.0);
+        // Reserve 10px for vertical scrollbar so nothing inside ever clips on the right!
+        let panel_w = (ui.available_width() - 10.0).max(200.0);
+        let tech_mode = self.config.technical_mode;
+        let last_user_idx = self
+            .messages
+            .iter()
+            .rposition(|m| m.role == ChatRole::User);
 
         if self.messages.is_empty() && !self.is_thinking {
             ui.add_space(36.0);
@@ -1316,11 +1332,10 @@ impl ItGaiApp {
                 );
             });
         } else {
-            // === STRUCTURED INCIDENT TIMELINE ===
+            // === STRUCTURED INCIDENT TIMELINE (Never yanks user to bottom!) ===
             ScrollArea::vertical()
                 .id_salt("chat_scroll")
                 .auto_shrink([false, false])
-                .stick_to_bottom(true)
                 .show(ui, |ui| {
                     ui.set_width(panel_w);
                     ui.set_max_width(panel_w);
@@ -1340,7 +1355,7 @@ impl ItGaiApp {
                                 .show(ui, |ui| {
                                     ui.set_min_width(inner_w);
                                     ui.set_max_width(inner_w);
-                                    render_formatted_text(ui, &msg.text, &mut copy_toast);
+                                    render_formatted_text(ui, inner_w, &msg.text, &mut copy_toast);
                                 });
                             let r = resp.response.rect;
                             ui.painter().line_segment(
@@ -1350,10 +1365,15 @@ impl ItGaiApp {
                                 ],
                                 Stroke::new(3.0_f32, theme::ACCENT),
                             );
+                            // Scroll once to the top of a newly submitted question so answers unfold right beneath it
+                            if self.scroll_to_new_question && last_user_idx == Some(idx) {
+                                resp.response.scroll_to_me(Some(egui::Align::TOP));
+                                self.scroll_to_new_question = false;
+                            }
                         } else {
                             // Timeline Steps FIRST (full-width progressive disclosure)
                             if !msg.tool_traces.is_empty() {
-                                let inner_w = (panel_w - 20.0).max(120.0);
+                                let inner_w = (panel_w - 24.0).max(120.0);
                                 egui::Frame::new()
                                     .fill(theme::BG_SURFACE)
                                     .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
@@ -1372,23 +1392,32 @@ impl ItGaiApp {
                                             .color(theme::GREEN),
                                         )
                                         .id_salt(format!("trace_{}", idx))
-                                        .default_open(self.config.technical_mode)
+                                        .default_open(tech_mode)
                                         .show(ui, |ui| {
+                                            let body_w = (inner_w - 22.0).max(100.0);
+                                            ui.set_max_width(body_w);
                                             for (t_idx, t) in msg.tool_traces.iter().enumerate() {
-                                                ui.add_space(4.0);
+                                                ui.add_space(5.0);
                                                 ui.horizontal(|ui| {
                                                     ui.label(
                                                         RichText::new("●")
                                                             .size(8.5)
                                                             .color(theme::GREEN),
                                                     );
-                                                    ui.label(
-                                                        RichText::new(&t.summary)
-                                                            .size(12.0)
-                                                            .color(theme::TEXT_PRIMARY),
-                                                    );
+                                                    ui.vertical(|ui| {
+                                                        ui.set_max_width(
+                                                            (body_w - 18.0).max(80.0),
+                                                        );
+                                                        theme::wrap_label(
+                                                            ui,
+                                                            RichText::new(&t.summary)
+                                                                .size(12.0)
+                                                                .color(theme::TEXT_PRIMARY),
+                                                        );
+                                                    });
                                                 });
                                                 if let Some(ref c) = t.command {
+                                                    ui.add_space(3.0);
                                                     theme::command_box(
                                                         ui,
                                                         &format!("trace_cmd_{}_{}", idx, t_idx),
@@ -1397,16 +1426,20 @@ impl ItGaiApp {
                                                         &mut copy_toast,
                                                     );
                                                 }
+                                                ui.add_space(3.0);
+                                                let out_w = (body_w - 16.0).max(80.0);
                                                 egui::Frame::new()
                                                     .fill(theme::BG_TERMINAL)
                                                     .corner_radius(CornerRadius::same(6))
                                                     .inner_margin(Margin::same(8))
                                                     .show(ui, |ui| {
-                                                        ui.label(
-                                                            RichText::new(&t.raw_output)
-                                                                .monospace()
-                                                                .size(11.0)
-                                                                .color(theme::TEXT_SECONDARY),
+                                                        ui.set_min_width(out_w);
+                                                        ui.set_max_width(out_w);
+                                                        theme::wrap_mono_label(
+                                                            ui,
+                                                            &t.raw_output,
+                                                            11.0,
+                                                            theme::TEXT_SECONDARY,
                                                         );
                                                     });
                                             }
@@ -1415,11 +1448,14 @@ impl ItGaiApp {
                                 ui.add_space(8.0);
                             }
 
-                            // Calm Diagnostic Verdict
+                            // Calm Diagnostic Verdict (dynamically renders Plain or Tech!)
+                            let verdict_w = (panel_w - 8.0).max(120.0);
+                            let visible_text = msg.display_text(tech_mode).to_string();
                             egui::Frame::new()
                                 .inner_margin(Margin::symmetric(4, 2))
                                 .show(ui, |ui| {
-                                    ui.set_max_width((panel_w - 8.0).max(120.0));
+                                    ui.set_min_width(verdict_w);
+                                    ui.set_max_width(verdict_w);
 
                                     if msg.redactions_count > 0 {
                                         theme::badge(
@@ -1435,9 +1471,14 @@ impl ItGaiApp {
                                         ui.add_space(4.0);
                                     }
 
-                                    render_formatted_text(ui, &msg.text, &mut copy_toast);
+                                    render_formatted_text(
+                                        ui,
+                                        verdict_w,
+                                        &visible_text,
+                                        &mut copy_toast,
+                                    );
 
-                                    if !msg.text.trim().is_empty() {
+                                    if !visible_text.trim().is_empty() {
                                         ui.add_space(4.0);
                                         ui.horizontal(|ui| {
                                             if let Some(ref m) = msg.model_used {
@@ -1450,19 +1491,8 @@ impl ItGaiApp {
                                             ui.with_layout(
                                                 egui::Layout::right_to_left(egui::Align::Center),
                                                 |ui| {
-                                                    if ui
-                                                        .add(
-                                                            egui::Button::new(
-                                                                RichText::new("Copy")
-                                                                    .size(10.5)
-                                                                    .color(theme::TEXT_MUTED),
-                                                            )
-                                                            .fill(Color32::TRANSPARENT)
-                                                            .stroke(Stroke::NONE),
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        ui.ctx().copy_text(msg.text.clone());
+                                                    if theme::ghost_button(ui, "Copy").clicked() {
+                                                        ui.ctx().copy_text(visible_text.clone());
                                                         copy_toast = Some("Copied reply".into());
                                                     }
                                                 },
@@ -1479,12 +1509,16 @@ impl ItGaiApp {
                                         )
                                         .id_salt(format!("reason_{}", idx))
                                         .show(ui, |ui| {
+                                            let r_w = (verdict_w - 36.0).max(100.0);
                                             egui::Frame::new()
                                                 .fill(theme::BG_SURFACE)
                                                 .corner_radius(CornerRadius::same(8))
                                                 .inner_margin(Margin::same(10))
                                                 .show(ui, |ui| {
-                                                    ui.label(
+                                                    ui.set_min_width(r_w);
+                                                    ui.set_max_width(r_w);
+                                                    theme::wrap_label(
+                                                        ui,
                                                         RichText::new(reasoning)
                                                             .size(12.0)
                                                             .color(theme::TEXT_SECONDARY),
@@ -1495,6 +1529,7 @@ impl ItGaiApp {
 
                                     if !msg.file_matches.is_empty() {
                                         ui.add_space(8.0);
+                                        let fm_w = (verdict_w - 24.0).max(100.0);
                                         for f in &msg.file_matches {
                                             egui::Frame::new()
                                                 .fill(theme::BG_CARD)
@@ -1502,15 +1537,22 @@ impl ItGaiApp {
                                                 .corner_radius(CornerRadius::same(8))
                                                 .inner_margin(Margin::symmetric(12, 8))
                                                 .show(ui, |ui| {
+                                                    ui.set_min_width(fm_w);
+                                                    ui.set_max_width(fm_w);
                                                     ui.horizontal(|ui| {
                                                         ui.vertical(|ui| {
-                                                            ui.label(
+                                                            ui.set_max_width(
+                                                                (fm_w - 64.0).max(80.0),
+                                                            );
+                                                            theme::wrap_label(
+                                                                ui,
                                                                 RichText::new(&f.name)
                                                                     .strong()
                                                                     .size(13.0)
                                                                     .color(theme::TEXT_PRIMARY),
                                                             );
-                                                            ui.label(
+                                                            theme::wrap_label(
+                                                                ui,
                                                                 RichText::new(format!(
                                                                     "{} · {}",
                                                                     itgai_core::tools::format_bytes(
@@ -1527,7 +1569,9 @@ impl ItGaiApp {
                                                                 egui::Align::Center,
                                                             ),
                                                             |ui| {
-                                                                if ui.button("Open").clicked() {
+                                                                if theme::ghost_button(ui, "Open")
+                                                                    .clicked()
+                                                                {
                                                                     let _ =
                                                                         open_path_in_file_manager(
                                                                             &f.path,
@@ -1559,6 +1603,7 @@ impl ItGaiApp {
                                         } else {
                                             theme::BG_CARD
                                         };
+                                        let act_w = (verdict_w - 28.0).max(120.0);
 
                                         egui::Frame::new()
                                             .fill(bg)
@@ -1569,7 +1614,8 @@ impl ItGaiApp {
                                             .corner_radius(CornerRadius::same(10))
                                             .inner_margin(Margin::symmetric(14, 12))
                                             .show(ui, |ui| {
-                                                ui.set_max_width((panel_w - 36.0).max(120.0));
+                                                ui.set_min_width(act_w);
+                                                ui.set_max_width(act_w);
 
                                                 if is_irreversible {
                                                     egui::Frame::new()
@@ -1577,7 +1623,8 @@ impl ItGaiApp {
                                                         .corner_radius(CornerRadius::same(6))
                                                         .inner_margin(Margin::symmetric(8, 4))
                                                         .show(ui, |ui| {
-                                                            ui.label(
+                                                            theme::wrap_label(
+                                                                ui,
                                                                 RichText::new(
                                                                     "POINT OF NO RETURN — IRREVERSIBLE ACTION",
                                                                 )
@@ -1589,13 +1636,15 @@ impl ItGaiApp {
                                                     ui.add_space(6.0);
                                                 }
 
+                                                theme::wrap_label(
+                                                    ui,
+                                                    RichText::new(&action.title)
+                                                        .strong()
+                                                        .size(14.0)
+                                                        .color(theme::TEXT_PRIMARY),
+                                                );
+                                                ui.add_space(4.0);
                                                 ui.horizontal_wrapped(|ui| {
-                                                    ui.label(
-                                                        RichText::new(&action.title)
-                                                            .strong()
-                                                            .size(14.0)
-                                                            .color(theme::TEXT_PRIMARY),
-                                                    );
                                                     if !is_irreversible {
                                                         theme::badge(
                                                             ui,
@@ -1637,7 +1686,7 @@ impl ItGaiApp {
                                                     );
                                                 }
 
-                                                if self.config.technical_mode || is_irreversible {
+                                                if tech_mode || is_irreversible {
                                                     ui.add_space(8.0);
                                                     theme::command_box_editable(
                                                         ui,
@@ -1693,7 +1742,9 @@ impl ItGaiApp {
                                                             if ui.add(approve).clicked() {
                                                                 approve_clicked = true;
                                                             }
-                                                            if ui.button("Cancel").clicked() {
+                                                            if theme::ghost_button(ui, "Cancel")
+                                                                .clicked()
+                                                            {
                                                                 cancel_clicked = true;
                                                             }
                                                         });
@@ -1725,7 +1776,7 @@ impl ItGaiApp {
                     // Live Step Timeline while actively running (clean full-width card)
                     if self.is_thinking {
                         ui.add_space(10.0);
-                        let inner_w = (panel_w - 24.0).max(120.0);
+                        let inner_w = (panel_w - 28.0).max(120.0);
                         egui::Frame::new()
                             .fill(theme::BG_SURFACE)
                             .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
@@ -1741,22 +1792,28 @@ impl ItGaiApp {
                                                 .size(8.5)
                                                 .color(theme::GREEN),
                                         );
-                                        theme::wrap_label(
-                                            ui,
-                                            RichText::new(done_step)
-                                                .size(12.0)
-                                                .color(theme::TEXT_MUTED),
-                                        );
+                                        ui.vertical(|ui| {
+                                            ui.set_max_width((inner_w - 22.0).max(80.0));
+                                            theme::wrap_label(
+                                                ui,
+                                                RichText::new(done_step)
+                                                    .size(12.0)
+                                                    .color(theme::TEXT_MUTED),
+                                            );
+                                        });
                                     });
                                 }
                                 ui.horizontal(|ui| {
                                     ui.spinner();
-                                    theme::wrap_label(
-                                        ui,
-                                        RichText::new(&self.thinking_label)
-                                            .size(12.5)
-                                            .color(theme::TEXT_PRIMARY),
-                                    );
+                                    ui.vertical(|ui| {
+                                        ui.set_max_width((inner_w - 26.0).max(80.0));
+                                        theme::wrap_label(
+                                            ui,
+                                            RichText::new(&self.thinking_label)
+                                                .size(12.5)
+                                                .color(theme::TEXT_PRIMARY),
+                                        );
+                                    });
                                 });
                             });
                     }
@@ -3667,7 +3724,12 @@ fn render_model_picker(
     changed
 }
 
-fn render_formatted_text(ui: &mut egui::Ui, text: &str, copy_toast: &mut Option<String>) {
+fn render_formatted_text(
+    ui: &mut egui::Ui,
+    max_w: f32,
+    text: &str,
+    copy_toast: &mut Option<String>,
+) {
     let mut in_code = false;
     let mut code_buf = String::new();
     let mut prose_buf = String::new();
@@ -3678,7 +3740,7 @@ fn render_formatted_text(ui: &mut egui::Ui, text: &str, copy_toast: &mut Option<
         if !trimmed.is_empty() {
             let cleaned = trimmed.replace("**", "");
             let mut job = LayoutJob::default();
-            job.wrap.max_width = ui.available_width().max(120.0);
+            job.wrap.max_width = max_w.max(100.0);
 
             let plain_fmt = TextFormat {
                 font_id: FontId::new(13.5, FontFamily::Proportional),
@@ -3686,21 +3748,38 @@ fn render_formatted_text(ui: &mut egui::Ui, text: &str, copy_toast: &mut Option<
                 ..Default::default()
             };
             let code_fmt = TextFormat {
-                font_id: FontId::new(12.2, FontFamily::Monospace),
+                font_id: FontId::new(12.0, FontFamily::Monospace),
                 color: Color32::from_rgb(186, 206, 255),
                 background: Color32::from_rgb(24, 29, 44),
                 ..Default::default()
             };
 
             // Render inline `backtick` commands in crisp monospace font distinct from prose!
+            // Insert soft zero-width break hints after `/` in very long paths so they wrap cleanly.
             for (i, segment) in cleaned.split('`').enumerate() {
                 if segment.is_empty() {
                     continue;
                 }
                 if i % 2 == 1 {
-                    job.append(&format!(" {} ", segment), 0.0, code_fmt.clone());
+                    let breakable = if segment.len() > 28 {
+                        segment.replace('/', "/\u{200B}")
+                    } else {
+                        segment.to_string()
+                    };
+                    job.append(&format!(" {} ", breakable), 0.0, code_fmt.clone());
                 } else {
-                    job.append(segment, 0.0, plain_fmt.clone());
+                    let breakable = segment
+                        .split(' ')
+                        .map(|tok| {
+                            if tok.len() > 34 && tok.contains('/') {
+                                tok.replace('/', "/\u{200B}")
+                            } else {
+                                tok.to_string()
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    job.append(&breakable, 0.0, plain_fmt.clone());
                 }
             }
             ui.add(egui::Label::new(job).wrap());

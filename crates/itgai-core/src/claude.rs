@@ -4,7 +4,8 @@ use crate::config::{AppConfig, ModelEntry, RoutingRole};
 use crate::memory::{MemoryStore, NewMemoryEntry};
 use crate::profile::MachineProfile;
 use crate::providers::{
-    call_provider, review_irreversible_action, summarize_fix_for_memory, ToolResultItem, TurnItem,
+    call_provider, review_irreversible_action, summarize_fix_for_memory, translate_reply_mode,
+    ToolResultItem, TurnItem,
 };
 use crate::redact::redact_secrets;
 use crate::shell_history::{load_shell_history, shell_history_prompt_context};
@@ -33,6 +34,10 @@ pub struct ToolTrace {
 pub struct ChatMessage {
     pub role: ChatRole,
     pub text: String,
+    #[serde(default)]
+    pub plain_text: Option<String>,
+    #[serde(default)]
+    pub tech_text: Option<String>,
     pub reasoning: Option<String>,
     pub model_used: Option<String>,
     pub tool_traces: Vec<ToolTrace>,
@@ -41,6 +46,16 @@ pub struct ChatMessage {
     pub action_status: Option<String>,
     pub logged_action_id: Option<i64>,
     pub redactions_count: usize,
+}
+
+impl ChatMessage {
+    pub fn display_text(&self, technical_mode: bool) -> &str {
+        if technical_mode {
+            self.tech_text.as_deref().unwrap_or(&self.text)
+        } else {
+            self.plain_text.as_deref().unwrap_or(&self.text)
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -202,7 +217,10 @@ impl ClaudeEngine {
             match msg.role {
                 ChatRole::User => turns.push(TurnItem::UserText(msg.text.clone())),
                 ChatRole::Assistant => turns.push(TurnItem::Assistant {
-                    text: msg.text.clone(),
+                    text: msg
+                        .tech_text
+                        .clone()
+                        .unwrap_or_else(|| msg.text.clone()),
                     reasoning: None,
                     tool_calls: Vec::new(),
                     raw_anthropic_content: None,
@@ -291,21 +309,35 @@ impl ClaudeEngine {
         }
 
         let Some(ref model) = pending.model_entry else {
-            let status_line = if result.success {
+            let plain_line = if result.success {
+                format!("Done — {} finished.", pending.action.title)
+            } else {
                 format!(
-                    "Done — {} succeeded (step #{} in Logs).",
-                    pending.action.title, logged_action_id
+                    "{} didn't succeed. Open the details drawer below to see why.",
+                    pending.action.title
+                )
+            };
+            let tech_line = if result.success {
+                format!(
+                    "Action #{} (`{}`) exited 0 ({}).",
+                    logged_action_id, pending.action.command, pending.action.title
                 )
             } else {
                 format!(
-                    "{} failed (exit {}, step #{}). Open the output drawer below.",
-                    pending.action.title, result.exit_code, logged_action_id
+                    "Action #{} (`{}`) failed with exit code {}.",
+                    logged_action_id, pending.action.command, result.exit_code
                 )
             };
             return Ok(AgentResponse {
                 message: ChatMessage {
                     role: ChatRole::Assistant,
-                    text: status_line,
+                    text: if config.technical_mode {
+                        tech_line.clone()
+                    } else {
+                        plain_line.clone()
+                    },
+                    plain_text: Some(plain_line),
+                    tech_text: Some(tech_line),
                     reasoning: None,
                     model_used: Some("Local Mode".into()),
                     tool_traces: vec![ToolTrace {
@@ -412,10 +444,19 @@ impl ClaudeEngine {
             });
 
             if reply.tool_calls.is_empty() {
+                let (plain, tech) =
+                    self.resolve_dual_reply(&reply.text, model, config, on_progress);
+                let active_text = if config.technical_mode {
+                    tech.clone()
+                } else {
+                    plain.clone()
+                };
                 return Ok(AgentResponse {
                     message: ChatMessage {
                         role: ChatRole::Assistant,
-                        text: reply.text,
+                        text: active_text,
+                        plain_text: Some(plain),
+                        tech_text: Some(tech),
                         reasoning: if reasoning_parts.is_empty() {
                             None
                         } else {
@@ -553,23 +594,35 @@ impl ClaudeEngine {
                     continue;
                 }
 
-                let reply_text = if reply.text.trim().is_empty() {
-                    if is_irreversible {
+                let (plain_text, tech_text) = if reply.text.trim().is_empty() {
+                    let plain = if is_irreversible {
                         format!(
-                            "I found a fix ({}), but it is irreversible and requires your approval below.",
+                            "I found a fix ({}), but it can't be undone — please review and approve it below.",
                             action.title
                         )
                     } else {
                         format!("Ready to apply: {}.", action.title)
-                    }
+                    };
+                    let tech = format!(
+                        "Proposed {} action (`{}`): `{}`",
+                        action.reversibility, action.title, action.command
+                    );
+                    (plain, tech)
                 } else {
-                    reply.text
+                    self.resolve_dual_reply(&reply.text, model, config, on_progress)
+                };
+                let active_text = if config.technical_mode {
+                    tech_text.clone()
+                } else {
+                    plain_text.clone()
                 };
 
                 return Ok(AgentResponse {
                     message: ChatMessage {
                         role: ChatRole::Assistant,
-                        text: reply_text,
+                        text: active_text,
+                        plain_text: Some(plain_text),
+                        tech_text: Some(tech_text),
                         reasoning: if reasoning_parts.is_empty() {
                             None
                         } else {
@@ -646,10 +699,21 @@ impl ClaudeEngine {
             turns.push(TurnItem::ToolResults(results));
         }
 
+        let plain_fallback = "Finished running checks — expand the terminal drawer above to inspect what I found.".to_string();
+        let tech_fallback = format!(
+            "Completed {} read-only tool check(s) (step limit reached). Inspect the terminal output above.",
+            traces.len()
+        );
         Ok(AgentResponse {
             message: ChatMessage {
                 role: ChatRole::Assistant,
-                text: "Finished running checks — open the terminal drawer below for details.".into(),
+                text: if config.technical_mode {
+                    tech_fallback.clone()
+                } else {
+                    plain_fallback.clone()
+                },
+                plain_text: Some(plain_fallback),
+                tech_text: Some(tech_fallback),
                 reasoning: if reasoning_parts.is_empty() {
                     None
                 } else {
@@ -668,6 +732,59 @@ impl ClaudeEngine {
             logs_updated,
             cost_delta: cost,
         })
+    }
+
+    /// Ensures every assistant reply has BOTH a Plain English and Technical version ready
+    /// so toggling Plain ↔ Tech translates all previous answers instantaneously.
+    fn resolve_dual_reply(
+        &self,
+        raw: &str,
+        primary_model: &ModelEntry,
+        config: &AppConfig,
+        on_progress: &dyn Fn(String),
+    ) -> (String, String) {
+        let (parsed_plain, parsed_tech) = parse_dual_response(raw);
+        match (parsed_plain, parsed_tech) {
+            (Some(p), Some(t)) => (p, t),
+            (Some(p), None) => {
+                let translator = config
+                    .resolve_model(RoutingRole::Summary)
+                    .unwrap_or(primary_model);
+                on_progress("Preparing technical view…".into());
+                let t = translate_reply_mode(&self.client, translator, &p, true)
+                    .unwrap_or_else(|| p.clone());
+                (p, t)
+            }
+            (None, Some(t)) => {
+                let translator = config
+                    .resolve_model(RoutingRole::Summary)
+                    .unwrap_or(primary_model);
+                on_progress("Preparing plain-English view…".into());
+                let p = translate_reply_mode(&self.client, translator, &t, false)
+                    .unwrap_or_else(|| t.clone());
+                (p, t)
+            }
+            (None, None) => {
+                let cleaned = raw.trim().to_string();
+                if cleaned.is_empty() {
+                    return (String::new(), String::new());
+                }
+                let translator = config
+                    .resolve_model(RoutingRole::Summary)
+                    .unwrap_or(primary_model);
+                if config.technical_mode {
+                    on_progress("Preparing plain-English view…".into());
+                    let p = translate_reply_mode(&self.client, translator, &cleaned, false)
+                        .unwrap_or_else(|| cleaned.clone());
+                    (p, cleaned)
+                } else {
+                    on_progress("Preparing technical view…".into());
+                    let t = translate_reply_mode(&self.client, translator, &cleaned, true)
+                        .unwrap_or_else(|| cleaned.clone());
+                    (cleaned, t)
+                }
+            }
+        }
     }
 
     fn run_local_mode(
@@ -885,10 +1002,30 @@ impl ClaudeEngine {
             turns: Vec::new(),
         });
 
+        let tech_reply = if traces.is_empty() {
+            reply.clone()
+        } else {
+            let cmds: Vec<String> = traces
+                .iter()
+                .filter_map(|t| t.command.as_ref().map(|c| format!("`{}`", c)))
+                .collect();
+            if cmds.is_empty() {
+                reply.clone()
+            } else {
+                format!("{}\n\nExecuted read-only checks: {}", reply, cmds.join(", "))
+            }
+        };
+
         AgentResponse {
             message: ChatMessage {
                 role: ChatRole::Assistant,
-                text: reply,
+                text: if config.technical_mode {
+                    tech_reply.clone()
+                } else {
+                    reply.clone()
+                },
+                plain_text: Some(reply),
+                tech_text: Some(tech_reply),
                 reasoning: None,
                 model_used: Some("Local Mode".into()),
                 tool_traces: traces,
@@ -1114,25 +1251,59 @@ fn execute_auto_tool(
     }
 }
 
-fn build_static_system_prompt(config: &AppConfig) -> String {
-    let style_rule = if config.technical_mode {
-        "LANGUAGE MODE: TECHNICAL.\n- Be concise, direct, zero filler. Include exact commands, service names, and paths."
-    } else {
-        "LANGUAGE MODE: PLAIN ENGLISH (DEFAULT).\n- Be crisp, calm, and jargon-free. Zero filler phrases or fluff.\n- Lead with what happened and the next step in 1–3 short sentences."
+fn parse_dual_response(raw: &str) -> (Option<String>, Option<String>) {
+    let extract = |open_tag: &str, close_tag: &str| -> Option<String> {
+        let lower = raw.to_lowercase();
+        let start = lower.find(open_tag)? + open_tag.len();
+        let end_rel = lower[start..].find(close_tag)?;
+        let content = raw[start..start + end_rel].trim().to_string();
+        if content.is_empty() {
+            None
+        } else {
+            Some(content)
+        }
     };
-
-    format!(
-        "You are IT gAI, a sharp desktop IT technician living directly on the user's computer.\n\
-         {}\n\
-         CORE WORKFLOW:\n\
-         1. USE YOUR SESSION CONTEXT: The user's Machine Profile (including immutable OS rules like Bluefin/Silverblue!), live health, Machine Memory, recent Command Log, and terminal history were captured at the start of this chat. Only call `refresh_live_context` if the user switches to a brand-new topic or you need fresher live metrics.\n\
-         2. INVESTIGATE DIRECTLY IN THE TERMINAL: Use `run_terminal_readonly` to run ANY strictly read-only command directly (`journalctl`, `dmesg`, `lspci -k`, `wpctl`, `nmcli`, `gsettings get`, `flatpak list`, `cat` configs, PowerShell `Get-*`, etc.) and read the output immediately. Always give a clear 1-line `reason`.\n\
-         3. REASON BEFORE CONCLUDING: Verify causes with read-only checks before suggesting fixes.\n\
-         4. FORMATTING COMMANDS: Wrap inline terminal commands in backticks (`` `cmd` ``), and put any command the user might want to copy into its own fenced code block (```bash ... ```).\n\
-         5. PROPOSING CHANGES (`propose_action`):\n\
-            - If reversible, set `reversibility: \"reversible\"` and ALWAYS provide an exact runnable `undo_command`.\n\
-            - If irreversible or severe loss (permanent deletes, `rm -rf`, wiping disks, breaking boot/OS), set `reversibility: \"irreversible\"` and `severity: \"severe\"` or `\"catastrophic\"`, and write a blunt, plain-English `consequence_plain` explaining exactly what happens the moment it runs.\n\
-         6. SAVE LASTING FIXES: Call `save_memory` when a lasting workaround or setting is applied.",
-        style_rule
+    (
+        extract("<plain>", "</plain>"),
+        extract("<tech>", "</tech>"),
     )
+}
+
+fn build_static_system_prompt(_config: &AppConfig) -> String {
+    "You are IT gAI, a sharp desktop IT technician living directly on the user's computer.\n\
+     DUAL-MODE OUTPUT (REQUIRED ON EVERY FINAL REPLY):\n\
+     Always include BOTH a Plain English version AND a Technical version in your final reply using exact XML tags so the user can switch instantly:\n\
+     <plain>\n\
+     Calm, everyday plain English with zero jargon or filler. Lead with what happened and what to do next in 1–4 crisp sentences.\n\
+     </plain>\n\
+     <tech>\n\
+     Concise technical breakdown with exact commands, paths, services, exit codes, and root cause details. Wrap inline commands in `backticks` and put copyable commands in fenced ```bash code blocks.\n\
+     </tech>\n\
+     Put nothing outside <plain>...</plain> and <tech>...</tech> in your final reply.\n\n\
+     CORE WORKFLOW:\n\
+     1. USE YOUR SESSION CONTEXT: The user's Machine Profile (including immutable OS rules like Bluefin/Silverblue!), live health, Machine Memory, recent Command Log, and terminal history were captured at the start of this chat. Only call `refresh_live_context` if the user switches to a brand-new topic or you need fresher live metrics.\n\
+     2. INVESTIGATE DIRECTLY IN THE TERMINAL: Use `run_terminal_readonly` to run ANY strictly read-only command directly (`journalctl`, `dmesg`, `lspci -k`, `wpctl`, `nmcli`, `gsettings get`, `flatpak list`, `cat` configs, PowerShell `Get-*`, etc.) and read the output immediately. Always give a clear 1-line `reason`.\n\
+     3. REASON BEFORE CONCLUDING: Verify causes with read-only checks before suggesting fixes.\n\
+     4. FORMATTING COMMANDS: Wrap inline terminal commands in backticks (`` `cmd` ``), and put any command the user might want to copy into its own fenced code block (```bash ... ```).\n\
+     5. PROPOSING CHANGES (`propose_action`):\n\
+        - If reversible, set `reversibility: \"reversible\"` and ALWAYS provide an exact runnable `undo_command`.\n\
+        - If irreversible or severe loss (permanent deletes, `rm -rf`, wiping disks, breaking boot/OS), set `reversibility: \"irreversible\"` and `severity: \"severe\"` or `\"catastrophic\"`, and write a blunt, plain-English `consequence_plain` explaining exactly what happens the moment it runs.\n\
+     6. SAVE LASTING FIXES: Call `save_memory` when a lasting workaround or setting is applied."
+        .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_dual_response;
+
+    #[test]
+    fn parses_dual_plain_and_tech_tags() {
+        let raw = "<plain>\nYour NVMe drive looks healthy.\n</plain>\n<tech>\nSMART status: PASSED (`nvme smart-log /dev/nvme0n1`).\n</tech>";
+        let (p, t) = parse_dual_response(raw);
+        assert_eq!(p.as_deref(), Some("Your NVMe drive looks healthy."));
+        assert_eq!(
+            t.as_deref(),
+            Some("SMART status: PASSED (`nvme smart-log /dev/nvme0n1`).")
+        );
+    }
 }

@@ -716,6 +716,36 @@ pub fn summarize_chat_for_memory(
     })
 }
 
+/// Fast fallback translator when a model omits `<plain>` or `<tech>` tags in its reply.
+pub fn translate_reply_mode(
+    client: &Client,
+    model: &ModelEntry,
+    source_text: &str,
+    to_technical: bool,
+) -> Option<String> {
+    let instruction = if to_technical {
+        "Rewrite this desktop IT answer in concise TECHNICAL mode: keep all facts accurate, include exact commands/paths/service names mentioned, wrap inline commands in `backticks`, and put copyable commands in fenced code blocks. Return ONLY the rewritten answer."
+    } else {
+        "Rewrite this desktop IT answer in calm, jargon-free PLAIN ENGLISH for a non-technical person: 1-4 short sentences explaining what happened and what to do next without raw commands or jargon. Return ONLY the rewritten answer."
+    };
+    let turns = vec![TurnItem::UserText(format!(
+        "{}\n\nOriginal answer:\n{}",
+        instruction, source_text
+    ))];
+    call_provider(
+        client,
+        model,
+        "You translate IT troubleshooting answers cleanly between Plain English and Technical language. Output only the rewritten answer.",
+        "",
+        &turns,
+        false,
+        false,
+    )
+    .ok()
+    .map(|r| r.text.trim().to_string())
+    .filter(|s| !s.is_empty())
+}
+
 fn tool_specs() -> Vec<(&'static str, &'static str, Value)> {
     vec![
         (
