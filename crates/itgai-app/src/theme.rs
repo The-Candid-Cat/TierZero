@@ -13,6 +13,7 @@ pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(36, 42, 58);
 pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(240, 242, 248);
 pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(142, 151, 173);
 pub const TEXT_MUTED: Color32 = Color32::from_rgb(104, 113, 135);
+pub const TEXT_PLACEHOLDER: Color32 = Color32::from_rgba_premultiplied(120, 130, 155, 110);
 pub const ACCENT: Color32 = Color32::from_rgb(118, 136, 255);
 pub const ACCENT_SOFT: Color32 = Color32::from_rgb(33, 40, 72);
 pub const GREEN: Color32 = Color32::from_rgb(52, 211, 153);
@@ -143,6 +144,34 @@ pub fn input_frame() -> egui::Frame {
         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::symmetric(12, 9))
+}
+
+/// Renders a frameless single-line or multi-line text input whose translucent placeholder
+/// disappears the moment the cursor starts blinking inside it.
+pub fn clean_text_edit(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    text: &mut String,
+    placeholder: &str,
+    multiline_rows: Option<usize>,
+    password: bool,
+) -> egui::Response {
+    let id = ui.make_persistent_id(id_salt);
+    let is_focused = ui.ctx().memory(|m| m.has_focus(id));
+    let mut edit = if let Some(rows) = multiline_rows {
+        egui::TextEdit::multiline(text).desired_rows(rows)
+    } else {
+        egui::TextEdit::singleline(text)
+    }
+    .id(id)
+    .frame(false)
+    .password(password)
+    .desired_width(f32::INFINITY);
+
+    if !is_focused {
+        edit = edit.hint_text(RichText::new(placeholder).color(TEXT_PLACEHOLDER));
+    }
+    ui.add(edit)
 }
 
 pub fn badge(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {

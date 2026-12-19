@@ -1,5 +1,5 @@
 use crate::theme;
-use egui::{Color32, CornerRadius, Margin, RichText, ScrollArea, Stroke, TextEdit, Vec2, ViewportCommand};
+use egui::{Color32, CornerRadius, Margin, RichText, ScrollArea, Stroke, Vec2, ViewportCommand};
 use itgai_core::memory::NewMemoryEntry;
 use itgai_core::{
     execute_approved_action, load_shell_history, open_path_in_file_manager, read_clipboard_text,
@@ -763,12 +763,13 @@ impl ItGaiApp {
             let box_w = (ui.available_width() - 68.0).max(120.0);
             theme::input_frame().show(ui, |ui| {
                 ui.set_width(box_w - 24.0);
-                let resp = ui.add(
-                    TextEdit::multiline(&mut self.input_text)
-                        .frame(false)
-                        .hint_text("Ask anything…")
-                        .desired_rows(1)
-                        .desired_width(f32::INFINITY),
+                let resp = theme::clean_text_edit(
+                    ui,
+                    "composer_input",
+                    &mut self.input_text,
+                    "Ask anything…",
+                    Some(1),
+                    false,
                 );
                 let enter_pressed = resp.has_focus()
                     && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
@@ -1358,14 +1359,15 @@ impl ItGaiApp {
             let w = (ui.available_width() - 74.0).max(120.0);
             theme::input_frame().show(ui, |ui| {
                 ui.set_width(w - 24.0);
-                if ui
-                    .add(
-                        TextEdit::singleline(&mut self.command_log_search)
-                            .frame(false)
-                            .hint_text("Filter commands…")
-                            .desired_width(f32::INFINITY),
-                    )
-                    .changed()
+                if theme::clean_text_edit(
+                    ui,
+                    "cmd_log_search",
+                    &mut self.command_log_search,
+                    "Filter commands…",
+                    None,
+                    false,
+                )
+                .changed()
                 {
                     self.reload_logs();
                 }
@@ -1602,11 +1604,13 @@ impl ItGaiApp {
 
         ui.add_space(6.0);
         theme::input_frame().show(ui, |ui| {
-            ui.add(
-                TextEdit::singleline(&mut self.shell_search)
-                    .frame(false)
-                    .hint_text("Search your terminal history…")
-                    .desired_width(f32::INFINITY),
+            theme::clean_text_edit(
+                ui,
+                "shell_search_input",
+                &mut self.shell_search,
+                "Search your terminal history…",
+                None,
+                false,
             );
         });
         ui.add_space(8.0);
@@ -1687,21 +1691,16 @@ impl ItGaiApp {
 
             if self.show_add_memory {
                 theme::card_frame(theme::BG_SURFACE).show(ui, |ui| {
-                    for (hint, field) in [
-                        ("Title (e.g. Mic muted after sleep)", &mut self.new_mem_title),
-                        ("Symptom", &mut self.new_mem_symptom),
-                        ("Root cause", &mut self.new_mem_root_cause),
-                        ("Fix applied", &mut self.new_mem_solution),
-                        ("How to undo", &mut self.new_mem_revert),
-                        ("Tags", &mut self.new_mem_tags),
+                    for (id, hint, field) in [
+                        ("mem_title", "Title (e.g. Mic muted after sleep)", &mut self.new_mem_title),
+                        ("mem_symp", "Symptom", &mut self.new_mem_symptom),
+                        ("mem_cause", "Root cause", &mut self.new_mem_root_cause),
+                        ("mem_sol", "Fix applied", &mut self.new_mem_solution),
+                        ("mem_undo", "How to undo", &mut self.new_mem_revert),
+                        ("mem_tags", "Tags", &mut self.new_mem_tags),
                     ] {
                         theme::input_frame().show(ui, |ui| {
-                            ui.add(
-                                TextEdit::singleline(field)
-                                    .frame(false)
-                                    .hint_text(hint)
-                                    .desired_width(f32::INFINITY),
-                            );
+                            theme::clean_text_edit(ui, id, field, hint, None, false);
                         });
                         ui.add_space(4.0);
                     }
@@ -1734,14 +1733,15 @@ impl ItGaiApp {
             }
 
             theme::input_frame().show(ui, |ui| {
-                if ui
-                    .add(
-                        TextEdit::singleline(&mut self.memory_search)
-                            .frame(false)
-                            .hint_text("Search saved fixes…")
-                            .desired_width(f32::INFINITY),
-                    )
-                    .changed()
+                if theme::clean_text_edit(
+                    ui,
+                    "mem_search_input",
+                    &mut self.memory_search,
+                    "Search saved fixes…",
+                    None,
+                    false,
+                )
+                .changed()
                 {
                     self.reload_memories();
                 }
@@ -1799,12 +1799,13 @@ impl ItGaiApp {
             ui.label(RichText::new("Cheat Sheet").size(14.5).strong());
             ui.add_space(4.0);
             theme::input_frame().show(ui, |ui| {
-                ui.add(
-                    TextEdit::multiline(&mut self.config.team_cheat_sheet)
-                        .frame(false)
-                        .hint_text("VPN, printer, custom setups…")
-                        .desired_rows(3)
-                        .desired_width(f32::INFINITY),
+                theme::clean_text_edit(
+                    ui,
+                    "cheat_sheet_input",
+                    &mut self.config.team_cheat_sheet,
+                    "VPN, printer, custom setups…",
+                    Some(3),
+                    false,
                 );
             });
             ui.add_space(6.0);
@@ -1957,12 +1958,13 @@ impl ItGaiApp {
                         let w = (ui.available_width() - 68.0).max(120.0);
                         theme::input_frame().show(ui, |ui| {
                             ui.set_width(w - 24.0);
-                            ui.add(
-                                TextEdit::singleline(&mut self.config.anthropic_api_key)
-                                    .frame(false)
-                                    .password(!self.show_api_key)
-                                    .hint_text("sk-ant-api03-…")
-                                    .desired_width(f32::INFINITY),
+                            theme::clean_text_edit(
+                                ui,
+                                "api_key_input",
+                                &mut self.config.anthropic_api_key,
+                                "sk-ant-api03-…",
+                                None,
+                                !self.show_api_key,
                             );
                         });
                         if ui
