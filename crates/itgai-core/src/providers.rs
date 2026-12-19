@@ -319,7 +319,6 @@ fn call_gemini(
         .trim_start_matches("models/")
         .to_string();
     let mut payload = Value::Null;
-    let mut status = reqwest::StatusCode::INTERNAL_SERVER_ERROR;
 
     for attempt in 0..2 {
         let url = format!(
@@ -333,7 +332,7 @@ fn call_gemini(
             .json(&body)
             .send()?;
 
-        status = resp.status();
+        let status = resp.status();
         payload = resp
             .json()
             .map_err(|e| anyhow!("Gemini response error (HTTP {}): {}", status, e))?;

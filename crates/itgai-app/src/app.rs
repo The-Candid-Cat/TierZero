@@ -42,6 +42,7 @@ enum WorkerEvent {
     PulseUpdate(HealthPulse),
     LocalScanDone(LocalDiscoveryResult),
     RemoteModelsFetched(Vec<String>),
+    EditModelsFetched(String, Vec<String>),
 }
 
 pub struct ItGaiApp {
@@ -91,6 +92,12 @@ pub struct ItGaiApp {
     fetched_remote_models: Vec<String>,
     is_fetching_remote: bool,
     last_probed_key: String,
+
+    // Inline model switcher for already-saved models
+    editing_model_id: Option<String>,
+    editing_model_draft: String,
+    editing_model_choices: Vec<String>,
+    is_fetching_edit_models: bool,
 
     new_local_name: String,
     new_local_url: String,
@@ -188,6 +195,10 @@ impl ItGaiApp {
             fetched_remote_models: Vec::new(),
             is_fetching_remote: false,
             last_probed_key: String::new(),
+            editing_model_id: None,
+            editing_model_draft: String::new(),
+            editing_model_choices: Vec::new(),
+            is_fetching_edit_models: false,
             new_local_name: String::new(),
             new_local_url: "default".into(),
             new_local_model: String::new(),
@@ -466,6 +477,12 @@ impl ItGaiApp {
                     self.fetched_remote_models = models;
                     if let Some(first) = self.fetched_remote_models.first() {
                         self.new_api_model = first.clone();
+                    }
+                }
+                WorkerEvent::EditModelsFetched(target_id, models) => {
+                    if self.editing_model_id.as_deref() == Some(target_id.as_str()) {
+                        self.is_fetching_edit_models = false;
+                        self.editing_model_choices = models;
                     }
                 }
                 WorkerEvent::UndoDone(res) => {
@@ -2024,11 +2041,17 @@ impl ItGaiApp {
                         );
                     } else {
                         let mut remove_id: Option<String> = None;
-                        for m in &self.config.models {
+                        let mut start_edit: Option<ModelEntry> = None;
+                        let mut apply_model_change: Option<(String, String)> = None;
+                        let mut close_edit = false;
+
+                        let snapshot = self.config.models.clone();
+                        for m in &snapshot {
+                            let is_editing = self.editing_model_id.as_deref() == Some(m.id.as_str());
                             egui::Frame::new()
                                 .fill(theme::BG_SURFACE)
                                 .corner_radius(CornerRadius::same(8))
-                                .inner_margin(Margin::symmetric(10, 7))
+                                .inner_margin(Margin::symmetric(10, 8))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         ui.vertical(|ui| {
@@ -2063,13 +2086,118 @@ impl ItGaiApp {
                                                 if ui.small_button("Remove").clicked() {
                                                     remove_id = Some(m.id.clone());
                                                 }
+                                                if ui
+                                                    .small_button(if is_editing {
+                                                        "Close"
+                                                    } else {
+                                                        "Switch model"
+                                                    })
+                                                    .clicked()
+                                                {
+                                                    if is_editing {
+                                                        close_edit = true;
+                                                    } else {
+                                                        start_edit = Some(m.clone());
+                                                    }
+                                                }
                                             },
                                         );
                                     });
+
+                                    if is_editing {
+                                        ui.add_space(6.0);
+                                        if self.is_fetching_edit_models {
+                                            ui.horizontal(|ui| {
+                                                ui.spinner();
+                                                ui.label(
+                                                    RichText::new("Fetching available models…")
+                                                        .size(11.5)
+                                                        .color(theme::TEXT_MUTED),
+                                                );
+                                            });
+                                        } else if !self.editing_model_choices.is_empty() {
+                                            ui.horizontal_wrapped(|ui| {
+                                                for choice in self.editing_model_choices.clone() {
+                                                    let active = choice == m.model_name;
+                                                    if theme::header_pill(
+                                                        ui,
+                                                        &choice,
+                                                        active,
+                                                        theme::GREEN,
+                                                        theme::GREEN_SOFT,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        apply_model_change =
+                                                            Some((m.id.clone(), choice));
+                                                    }
+                                                }
+                                            });
+                                        }
+                                        ui.add_space(6.0);
+                                        ui.horizontal(|ui| {
+                                            let w = (ui.available_width() - 62.0).max(120.0);
+                                            theme::input_frame().show(ui, |ui| {
+                                                ui.set_width(w - 24.0);
+                                                theme::clean_text_edit(
+                                                    ui,
+                                                    "edit_saved_model_id",
+                                                    &mut self.editing_model_draft,
+                                                    "Custom model ID…",
+                                                    None,
+                                                    false,
+                                                );
+                                            });
+                                            if ui.button("Save").clicked()
+                                                && !self.editing_model_draft.trim().is_empty()
+                                            {
+                                                apply_model_change = Some((
+                                                    m.id.clone(),
+                                                    self.editing_model_draft.trim().to_string(),
+                                                ));
+                                            }
+                                        });
+                                    }
                                 });
                             ui.add_space(4.0);
                         }
+
+                        if close_edit {
+                            self.editing_model_id = None;
+                            self.editing_model_choices.clear();
+                        }
+                        if let Some(m) = start_edit {
+                            self.editing_model_id = Some(m.id.clone());
+                            self.editing_model_draft = m.model_name.clone();
+                            self.editing_model_choices.clear();
+                            self.is_fetching_edit_models = true;
+                            let tx = self.tx.clone();
+                            let rctx = ctx.clone();
+                            thread::spawn(move || {
+                                let list = if m.is_local() {
+                                    discover_local_models(&m.base_url).models
+                                } else {
+                                    fetch_provider_models(m.provider, &m.api_key)
+                                };
+                                let _ = tx.send(WorkerEvent::EditModelsFetched(m.id, list));
+                                rctx.request_repaint();
+                            });
+                        }
+                        if let Some((id, new_model)) = apply_model_change {
+                            if let Some(entry) =
+                                self.config.models.iter_mut().find(|x| x.id == id)
+                            {
+                                entry.model_name = new_model.clone();
+                                let _ = self.config.save();
+                                self.toast = Some(format!("Switched to {}", new_model));
+                            }
+                            self.editing_model_id = None;
+                            self.editing_model_choices.clear();
+                        }
                         if let Some(id) = remove_id {
+                            if self.editing_model_id.as_deref() == Some(id.as_str()) {
+                                self.editing_model_id = None;
+                            }
                             self.config.remove_model(&id);
                             let _ = self.config.save();
                             self.toast = Some("Model removed".into());
