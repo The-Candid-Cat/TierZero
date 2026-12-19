@@ -1,3 +1,4 @@
+use crate::backup::{restore_file_backups, FileBackupRecord};
 use crate::config::AppConfig;
 use crate::tools::{execute_shell_command, ActionExecutionResult};
 use anyhow::{anyhow, Result};
@@ -30,6 +31,7 @@ pub struct CommandLogEntry {
     pub status: String,
     pub undone_at: Option<String>,
     pub depends_on_id: Option<i64>,
+    pub backups: Vec<FileBackupRecord>,
 }
 
 #[derive(Debug, Clone)]
@@ -48,6 +50,7 @@ pub struct NewCommandLog {
     pub output: String,
     pub status: String,
     pub depends_on_id: Option<i64>,
+    pub backups: Vec<FileBackupRecord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -132,7 +135,8 @@ impl AuditStore {
                 output TEXT NOT NULL,
                 status TEXT NOT NULL,
                 undone_at TEXT,
-                depends_on_id INTEGER
+                depends_on_id INTEGER,
+                backup_json TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS conversations (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -150,18 +154,28 @@ impl AuditStore {
                 model_used TEXT
             );",
         )?;
+        // Seamless migration for existing v0.2 databases
+        let _ = conn.execute(
+            "ALTER TABLE command_logs ADD COLUMN backup_json TEXT NOT NULL DEFAULT ''",
+            [],
+        );
         Ok(())
     }
 
     pub fn log_command(&self, entry: NewCommandLog) -> Result<CommandLogEntry> {
         let conn = self.connect()?;
         let now = Utc::now().format("%Y-%m-%d %H:%M:%S UTC").to_string();
+        let backup_json = if entry.backups.is_empty() {
+            String::new()
+        } else {
+            serde_json::to_string(&entry.backups).unwrap_or_default()
+        };
         conn.execute(
             "INSERT INTO command_logs (
                 created_at, session_id, kind, title, reason, command,
                 reversibility, severity, undo_command, undo_hint,
-                needs_admin, exit_code, output, status, undone_at, depends_on_id
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,NULL,?15)",
+                needs_admin, exit_code, output, status, undone_at, depends_on_id, backup_json
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,NULL,?15,?16)",
             params![
                 now,
                 entry.session_id,
@@ -178,6 +192,7 @@ impl AuditStore {
                 entry.output,
                 entry.status,
                 entry.depends_on_id,
+                backup_json,
             ],
         )?;
         let id = conn.last_insert_rowid();
@@ -199,6 +214,7 @@ impl AuditStore {
             status: entry.status,
             undone_at: None,
             depends_on_id: entry.depends_on_id,
+            backups: entry.backups,
         })
     }
 
@@ -210,7 +226,7 @@ impl AuditStore {
             let mut stmt = conn.prepare(
                 "SELECT id, created_at, session_id, kind, title, reason, command,
                         reversibility, severity, undo_command, undo_hint,
-                        needs_admin, exit_code, output, status, undone_at, depends_on_id
+                        needs_admin, exit_code, output, status, undone_at, depends_on_id, backup_json
                  FROM command_logs ORDER BY id DESC LIMIT ?1",
             )?;
             let rows = stmt.query_map(params![limit as i64], map_command_row)?;
@@ -222,7 +238,7 @@ impl AuditStore {
             let mut stmt = conn.prepare(
                 "SELECT id, created_at, session_id, kind, title, reason, command,
                         reversibility, severity, undo_command, undo_hint,
-                        needs_admin, exit_code, output, status, undone_at, depends_on_id
+                        needs_admin, exit_code, output, status, undone_at, depends_on_id, backup_json
                  FROM command_logs
                  WHERE title LIKE ?1 OR reason LIKE ?1 OR command LIKE ?1 OR output LIKE ?1 OR kind LIKE ?1
                  ORDER BY id DESC LIMIT ?2",
@@ -240,7 +256,7 @@ impl AuditStore {
         let mut stmt = conn.prepare(
             "SELECT id, created_at, session_id, kind, title, reason, command,
                     reversibility, severity, undo_command, undo_hint,
-                    needs_admin, exit_code, output, status, undone_at, depends_on_id
+                    needs_admin, exit_code, output, status, undone_at, depends_on_id, backup_json
              FROM command_logs WHERE id = ?1",
         )?;
         let mut rows = stmt.query_map(params![id], map_command_row)?;
@@ -272,7 +288,7 @@ impl AuditStore {
         let mut stmt = conn.prepare(
             "SELECT id, created_at, session_id, kind, title, reason, command,
                     reversibility, severity, undo_command, undo_hint,
-                    needs_admin, exit_code, output, status, undone_at, depends_on_id
+                    needs_admin, exit_code, output, status, undone_at, depends_on_id, backup_json
              FROM command_logs
              WHERE kind = 'action' AND status = 'active' AND id > ?1
              ORDER BY id DESC",
@@ -285,11 +301,17 @@ impl AuditStore {
 
         let mut irreversible_warnings = Vec::new();
         for step in &dependent_steps {
-            if step.reversibility == "irreversible" || step.undo_command.trim().is_empty() {
+            let has_backup = !step.backups.is_empty();
+            if step.reversibility == "irreversible"
+                || (step.undo_command.trim().is_empty() && !has_backup)
+            {
                 irreversible_warnings.push(step.clone());
             }
         }
-        if target.reversibility == "irreversible" || target.undo_command.trim().is_empty() {
+        let target_has_backup = !target.backups.is_empty();
+        if target.reversibility == "irreversible"
+            || (target.undo_command.trim().is_empty() && !target_has_backup)
+        {
             irreversible_warnings.push(target.clone());
         }
 
@@ -314,13 +336,15 @@ impl AuditStore {
 
         let mut undone_ids = Vec::new();
         for step in steps_to_undo {
-            if step.undo_command.trim().is_empty() {
+            let has_backups = !step.backups.is_empty();
+            let has_cmd = !step.undo_command.trim().is_empty();
+            if !has_backups && !has_cmd {
                 return Ok(UndoRunReport {
                     undone_ids,
                     failed_step: Some((
                         step.id,
                         format!(
-                            "Step #{} ({}) has no automatic undo command. Manual hint: {}",
+                            "Step #{} ({}) has no automatic undo command or file backup. Manual hint: {}",
                             step.id,
                             step.title,
                             if step.undo_hint.is_empty() {
@@ -330,35 +354,74 @@ impl AuditStore {
                             }
                         ),
                     )),
-                    summary: format!("Stopped at step #{} (no automatic undo command).", step.id),
+                    summary: format!("Stopped at step #{} (no automatic undo).", step.id),
                 });
             }
 
-            let res: ActionExecutionResult =
-                execute_shell_command(&step.undo_command, step.needs_admin, 30);
+            let mut log_notes = Vec::new();
+            let mut overall_ok = true;
+            let mut exit_code = 0i32;
+
+            // 1. Restore any snapshotted config files losslessly first!
+            if has_backups {
+                match restore_file_backups(&step.backups) {
+                    Ok(paths) => {
+                        log_notes.push(format!("Restored backed-up file(s): {}", paths.join(", ")));
+                    }
+                    Err(e) => {
+                        overall_ok = false;
+                        exit_code = -1;
+                        log_notes.push(format!("File backup restore failed: {}", e));
+                    }
+                }
+            }
+
+            // 2. Run undo_command if present (and file restore succeeded)
+            if overall_ok && has_cmd {
+                let res: ActionExecutionResult =
+                    execute_shell_command(&step.undo_command, step.needs_admin, 30);
+                exit_code = res.exit_code;
+                if !res.output.trim().is_empty() {
+                    log_notes.push(res.output);
+                }
+                if !res.success {
+                    overall_ok = false;
+                }
+            }
+
+            let combined_out = if log_notes.is_empty() {
+                "(undone)".into()
+            } else {
+                log_notes.join("\n")
+            };
 
             let _ = self.log_command(NewCommandLog {
                 session_id: step.session_id,
                 kind: "undo".into(),
                 title: format!("Undo #{}: {}", step.id, step.title),
                 reason: format!("User requested undo of step #{}", plan.target.id),
-                command: step.undo_command.clone(),
+                command: if has_cmd {
+                    step.undo_command.clone()
+                } else {
+                    "(restored file snapshot)".into()
+                },
                 reversibility: "readonly".into(),
                 severity: "none".into(),
                 undo_command: String::new(),
                 undo_hint: String::new(),
                 needs_admin: step.needs_admin,
-                exit_code: res.exit_code,
-                output: res.output.clone(),
-                status: if res.success {
+                exit_code,
+                output: combined_out.clone(),
+                status: if overall_ok {
                     "completed".into()
                 } else {
                     "failed".into()
                 },
                 depends_on_id: Some(step.id),
+                backups: Vec::new(),
             });
 
-            if res.success {
+            if overall_ok {
                 self.mark_undone(step.id)?;
                 undone_ids.push(step.id);
             } else {
@@ -368,7 +431,7 @@ impl AuditStore {
                         step.id,
                         format!(
                             "Undo of #{} ({}) failed (exit {}): {}",
-                            step.id, step.title, res.exit_code, res.output
+                            step.id, step.title, exit_code, combined_out
                         ),
                     )),
                     summary: format!("Undo failed at step #{}; remaining steps were not run.", step.id),
@@ -531,6 +594,12 @@ impl AuditStore {
 }
 
 fn map_command_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CommandLogEntry> {
+    let backup_str: String = r.get(17).unwrap_or_default();
+    let backups: Vec<FileBackupRecord> = if backup_str.is_empty() {
+        Vec::new()
+    } else {
+        serde_json::from_str(&backup_str).unwrap_or_default()
+    };
     Ok(CommandLogEntry {
         id: r.get(0)?,
         created_at: r.get(1)?,
@@ -549,6 +618,7 @@ fn map_command_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CommandLogEntry> {
         status: r.get(14)?,
         undone_at: r.get(15)?,
         depends_on_id: r.get(16)?,
+        backups,
     })
 }
 
@@ -578,6 +648,7 @@ mod tests {
                 output: "step1".into(),
                 status: "active".into(),
                 depends_on_id: None,
+                backups: Vec::new(),
             })
             .unwrap();
 
@@ -597,6 +668,7 @@ mod tests {
                 output: "step2".into(),
                 status: "active".into(),
                 depends_on_id: Some(step1.id),
+                backups: Vec::new(),
             })
             .unwrap();
 

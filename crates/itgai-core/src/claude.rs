@@ -1,4 +1,5 @@
 use crate::audit::{AuditStore, NewCommandLog};
+use crate::backup::snapshot_files_in_command;
 use crate::config::{AppConfig, ModelEntry, RoutingRole};
 use crate::memory::{MemoryStore, NewMemoryEntry};
 use crate::profile::MachineProfile;
@@ -143,8 +144,10 @@ impl ClaudeEngine {
         profile: &MachineProfile,
         memory: &MemoryStore,
         audit: &AuditStore,
+        on_progress: &dyn Fn(String),
     ) -> Result<AgentResponse> {
         if !config.has_any_model() {
+            on_progress("Running local diagnostic check…".into());
             return Ok(self.run_local_mode(session_id, user_input, profile, memory, audit, config));
         }
 
@@ -177,7 +180,6 @@ impl ClaudeEngine {
         };
         turns.push(TurnItem::UserText(clean_input));
 
-        // Try primary model; if auto_fallback is enabled and it fails, try other saved models cleanly
         let mut candidates = vec![primary];
         if config.routing.auto_fallback {
             for m in &config.models {
@@ -189,6 +191,7 @@ impl ClaudeEngine {
 
         let mut last_err = String::new();
         for model in candidates {
+            on_progress(format!("Checking context & asking {}…", model.name));
             match self.run_agent_loop(
                 session_id,
                 &model,
@@ -203,6 +206,7 @@ impl ClaudeEngine {
                 &mut redactions,
                 false,
                 false,
+                on_progress,
             ) {
                 Ok(resp) => return Ok(resp),
                 Err(e) => {
@@ -225,6 +229,7 @@ impl ClaudeEngine {
         profile: &MachineProfile,
         memory: &MemoryStore,
         audit: &AuditStore,
+        on_progress: &dyn Fn(String),
     ) -> Result<AgentResponse> {
         let (clean_out, mut redactions) = if config.redaction_enabled {
             redact_secrets(&result.output)
@@ -232,10 +237,10 @@ impl ClaudeEngine {
             (result.output.clone(), 0)
         };
 
-        // Optional post-task Memory Summary using the user's configured Summary model
         let mut memory_updated = false;
         if result.success {
             if let Some(sum_model) = config.resolve_model(RoutingRole::Summary) {
+                on_progress(format!("Updating Machine Memory ({})…", sum_model.name));
                 if let Some(entry) =
                     summarize_fix_for_memory(&self.client, sum_model, &pending.action, &clean_out)
                 {
@@ -313,6 +318,7 @@ impl ClaudeEngine {
             &mut redactions,
             memory_updated,
             true,
+            on_progress,
         )
     }
 
@@ -332,6 +338,7 @@ impl ClaudeEngine {
         redactions: &mut usize,
         mut memory_updated: bool,
         mut logs_updated: bool,
+        on_progress: &dyn Fn(String),
     ) -> Result<AgentResponse> {
         let mut cost = CostTracker::default();
         let (static_system, live_context) = build_system_prompts(profile, memory, audit, config);
@@ -433,6 +440,7 @@ impl ClaudeEngine {
                 if is_irreversible {
                     if let Some(reviewer) = config.resolve_model(RoutingRole::IrreversibleReview) {
                         if reviewer.id != model.id {
+                            on_progress(format!("Running safety review ({})…", reviewer.name));
                             if let Some(second_opinion) = review_irreversible_action(
                                 &self.client,
                                 reviewer,
@@ -450,8 +458,10 @@ impl ClaudeEngine {
                     }
                 }
 
-                // Auto-run reversible fixes if enabled
+                // Auto-run reversible fixes if enabled (with automatic file backups before edit!)
                 if config.auto_run_reversible && !is_irreversible {
+                    on_progress(format!("Backing up files & running: {}…", action.title));
+                    let backups = snapshot_files_in_command(&action.command);
                     let exec = tools::execute_approved_action(&action);
                     let (clean_out, r_cnt) = if config.redaction_enabled {
                         redact_secrets(&exec.output)
@@ -479,6 +489,7 @@ impl ClaudeEngine {
                             "failed".into()
                         },
                         depends_on_id: action.depends_on_action_id,
+                        backups,
                     });
                     logs_updated = true;
                     let act_id = logged.map(|l| l.id).unwrap_or(0);
@@ -546,6 +557,18 @@ impl ClaudeEngine {
             // Execute read-only / auto tools and feed results back
             let mut results = Vec::new();
             for call in &reply.tool_calls {
+                let step_label = match call.name.as_str() {
+                    "run_terminal_readonly" => call.input["reason"]
+                        .as_str()
+                        .map(|r| format!("Checking: {}", r))
+                        .unwrap_or_else(|| "Running read-only terminal check…".into()),
+                    "find_files" => "Searching files…".into(),
+                    "read_terminal_history" => "Checking recent terminal history…".into(),
+                    "search_memory" => "Checking Machine Memory…".into(),
+                    "save_memory" => "Saving to Machine Memory…".into(),
+                    _ => format!("Running {}…", call.name),
+                };
+                on_progress(step_label);
                 let (raw_output, summary, cmd_opt, new_files, mem_changed, did_log) =
                     execute_auto_tool(session_id, &call.name, &call.input, memory, audit, config);
                 if !new_files.is_empty() {
@@ -656,6 +679,7 @@ impl ClaudeEngine {
                     "failed".into()
                 },
                 depends_on_id: None,
+                backups: Vec::new(),
             });
             logs_updated = true;
             traces.push(ToolTrace {
@@ -770,6 +794,7 @@ impl ClaudeEngine {
                 output: out.clone(),
                 status: "completed".into(),
                 depends_on_id: None,
+                backups: Vec::new(),
             });
             logs_updated = true;
             traces.push(ToolTrace {
@@ -893,6 +918,7 @@ fn execute_auto_tool(
                             "failed".into()
                         },
                         depends_on_id: None,
+                        backups: Vec::new(),
                     });
                     (
                         format!("Exit code: {}\n{}", res.exit_code, clean),

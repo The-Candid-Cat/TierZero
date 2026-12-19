@@ -1,4 +1,5 @@
 pub mod audit;
+pub mod backup;
 pub mod claude;
 pub mod config;
 pub mod local_models;
@@ -13,6 +14,7 @@ pub use audit::{
     AuditStore, CommandLogEntry, ConversationSummary, NewCommandLog, StoredMessage, UndoPlan,
     UndoRunReport,
 };
+pub use backup::{restore_file_backups, snapshot_files_in_command, FileBackupRecord};
 pub use claude::{
     AgentResponse, ChatMessage, ChatRole, ClaudeEngine, CostTracker, PendingAction, ToolTrace,
 };

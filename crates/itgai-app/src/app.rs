@@ -4,10 +4,11 @@ use itgai_core::memory::NewMemoryEntry;
 use itgai_core::{
     default_model_for_provider, detect_provider_from_key, discover_local_models,
     execute_approved_action, fetch_provider_models, load_shell_history, open_path_in_file_manager,
-    read_clipboard_text, redact_secrets, AgentResponse, AppConfig, AuditStore, ChatMessage,
-    ChatRole, ClaudeEngine, CommandLogEntry, ConversationSummary, CostTracker, HealthPulse,
-    LocalDiscoveryResult, MachineProfile, MemoryEntry, MemoryStore, ModelEntry, NewCommandLog,
-    PendingAction, ProviderKind, RoutingRole, ShellHistoryReport, UndoPlan, UndoRunReport,
+    read_clipboard_text, redact_secrets, snapshot_files_in_command, AgentResponse, AppConfig,
+    AuditStore, ChatMessage, ChatRole, ClaudeEngine, CommandLogEntry, ConversationSummary,
+    CostTracker, HealthPulse, LocalDiscoveryResult, MachineProfile, MemoryEntry, MemoryStore,
+    ModelEntry, NewCommandLog, PendingAction, ProviderKind, RoutingRole, ShellHistoryReport,
+    UndoPlan, UndoRunReport,
 };
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
@@ -36,6 +37,7 @@ enum AddModelTab {
 }
 
 enum WorkerEvent {
+    ProgressStep(String),
     AgentDone(Result<AgentResponse, String>),
     UndoDone(Result<UndoRunReport, String>),
     ProfileRefreshed(MachineProfile),
@@ -79,6 +81,7 @@ pub struct ItGaiApp {
     pending_action: Option<PendingAction>,
     is_thinking: bool,
     thinking_label: String,
+    live_steps: Vec<String>,
     cost: CostTracker,
     toast: Option<String>,
 
@@ -186,6 +189,7 @@ impl ItGaiApp {
             pending_action: None,
             is_thinking: false,
             thinking_label: String::new(),
+            live_steps: Vec::new(),
             cost: CostTracker::default(),
             toast: None,
             add_model_tab: AddModelTab::ApiKey,
@@ -279,8 +283,9 @@ impl ItGaiApp {
         });
         self.pending_action = None;
         self.is_thinking = true;
+        self.live_steps.clear();
         self.thinking_label = if self.config.has_any_model() {
-            "Investigating…".into()
+            "Checking context…".into()
         } else {
             "Checking…".into()
         };
@@ -295,8 +300,23 @@ impl ItGaiApp {
 
         thread::spawn(move || {
             let engine = ClaudeEngine::new();
+            let progress_tx = tx.clone();
+            let progress_ctx = repaint_ctx.clone();
+            let on_progress = move |step: String| {
+                let _ = progress_tx.send(WorkerEvent::ProgressStep(step));
+                progress_ctx.request_repaint();
+            };
             let res = engine
-                .ask(session_id, &trimmed, &history, &config, &profile, &memory, &audit)
+                .ask(
+                    session_id,
+                    &trimmed,
+                    &history,
+                    &config,
+                    &profile,
+                    &memory,
+                    &audit,
+                    &on_progress,
+                )
                 .map_err(|e| e.to_string());
             let _ = tx.send(WorkerEvent::AgentDone(res));
             repaint_ctx.request_repaint();
@@ -318,7 +338,8 @@ impl ItGaiApp {
 
         let session_id = self.current_session_id.unwrap_or(0);
         self.is_thinking = true;
-        self.thinking_label = format!("Running {}…", pending.action.title);
+        self.live_steps.clear();
+        self.thinking_label = format!("Backing up files & running {}…", pending.action.title);
 
         let config = self.config.clone();
         let profile = self.profile.clone();
@@ -328,6 +349,20 @@ impl ItGaiApp {
         let repaint_ctx = ctx.clone();
 
         thread::spawn(move || {
+            let backups = snapshot_files_in_command(&pending.action.command);
+            if !backups.is_empty() {
+                let _ = tx.send(WorkerEvent::ProgressStep(format!(
+                    "Backed up {} file(s) for lossless Undo",
+                    backups.len()
+                )));
+                repaint_ctx.request_repaint();
+            }
+            let _ = tx.send(WorkerEvent::ProgressStep(format!(
+                "Executing: {}",
+                pending.action.title
+            )));
+            repaint_ctx.request_repaint();
+
             let exec_res = execute_approved_action(&pending.action);
             let (clean_out, _) = if config.redaction_enabled {
                 redact_secrets(&exec_res.output)
@@ -354,13 +389,28 @@ impl ItGaiApp {
                     "failed".into()
                 },
                 depends_on_id: pending.action.depends_on_action_id,
+                backups,
             });
             let logged_id = logged.map(|l| l.id).unwrap_or(0);
 
             let engine = ClaudeEngine::new();
+            let progress_tx = tx.clone();
+            let progress_ctx = repaint_ctx.clone();
+            let on_progress = move |step: String| {
+                let _ = progress_tx.send(WorkerEvent::ProgressStep(step));
+                progress_ctx.request_repaint();
+            };
             let res = engine
                 .continue_after_action(
-                    session_id, &pending, &exec_res, logged_id, &config, &profile, &memory, &audit,
+                    session_id,
+                    &pending,
+                    &exec_res,
+                    logged_id,
+                    &config,
+                    &profile,
+                    &memory,
+                    &audit,
+                    &on_progress,
                 )
                 .map_err(|e| e.to_string());
             let _ = tx.send(WorkerEvent::AgentDone(res));
@@ -459,6 +509,12 @@ impl ItGaiApp {
     fn poll_events(&mut self) {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
+                WorkerEvent::ProgressStep(step) => {
+                    if !self.thinking_label.is_empty() && self.thinking_label != step {
+                        self.live_steps.push(std::mem::take(&mut self.thinking_label));
+                    }
+                    self.thinking_label = step;
+                }
                 WorkerEvent::PulseUpdate(p) => {
                     self.pulse = p;
                 }
@@ -510,6 +566,7 @@ impl ItGaiApp {
                 WorkerEvent::AgentDone(res) => {
                     self.is_thinking = false;
                     self.thinking_label.clear();
+                    self.live_steps.clear();
                     match res {
                         Ok(agent_resp) => {
                             self.cost.input_tokens += agent_resp.cost_delta.input_tokens;
@@ -882,6 +939,7 @@ impl ItGaiApp {
         let mut approve_clicked = false;
         let mut cancel_clicked = false;
         let mut go_settings = false;
+        let mut copy_toast: Option<String> = None;
 
         ScrollArea::vertical()
             .id_salt("chat_scroll")
@@ -964,7 +1022,7 @@ impl ItGaiApp {
                                 .inner_margin(Margin::symmetric(14, 10))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
-                                    render_formatted_text(ui, &msg.text);
+                                    render_formatted_text(ui, &msg.text, &mut copy_toast);
                                 });
                         } else {
                             // Frameless clean editorial reply (no box-in-box clutter)
@@ -987,7 +1045,40 @@ impl ItGaiApp {
                                         ui.add_space(4.0);
                                     }
 
-                                    render_formatted_text(ui, &msg.text);
+                                    render_formatted_text(ui, &msg.text, &mut copy_toast);
+
+                                    if !msg.text.trim().is_empty() {
+                                        ui.add_space(4.0);
+                                        ui.horizontal(|ui| {
+                                            if let Some(ref m) = msg.model_used {
+                                                ui.label(
+                                                    RichText::new(m)
+                                                        .size(10.5)
+                                                        .color(theme::TEXT_MUTED),
+                                                );
+                                            }
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if ui
+                                                        .add(
+                                                            egui::Button::new(
+                                                                RichText::new("Copy")
+                                                                    .size(10.5)
+                                                                    .color(theme::TEXT_MUTED),
+                                                            )
+                                                            .fill(Color32::TRANSPARENT)
+                                                            .stroke(Stroke::NONE),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        ui.ctx().copy_text(msg.text.clone());
+                                                        copy_toast = Some("Copied reply".into());
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    }
 
                                     if let Some(ref reasoning) = msg.reasoning {
                                         ui.add_space(6.0);
@@ -1275,18 +1366,45 @@ impl ItGaiApp {
 
                     if self.is_thinking {
                         ui.add_space(10.0);
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label(
-                                RichText::new(&self.thinking_label)
-                                    .size(12.5)
-                                    .color(theme::TEXT_MUTED),
-                            );
-                        });
+                        egui::Frame::new()
+                            .fill(theme::BG_SURFACE)
+                            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::symmetric(12, 10))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                for done_step in &self.live_steps {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("✓")
+                                                .size(12.0)
+                                                .strong()
+                                                .color(theme::GREEN),
+                                        );
+                                        ui.label(
+                                            RichText::new(done_step)
+                                                .size(12.0)
+                                                .color(theme::TEXT_MUTED),
+                                        );
+                                    });
+                                }
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(
+                                        RichText::new(&self.thinking_label)
+                                            .size(12.5)
+                                            .color(theme::TEXT_PRIMARY),
+                                    );
+                                });
+                            });
                     }
                     ui.add_space(10.0);
                 }
             });
+
+        if let Some(t) = copy_toast {
+            self.toast = Some(t);
+        }
 
         if go_settings {
             self.tab = ActiveTab::Settings;
@@ -1501,6 +1619,19 @@ impl ItGaiApp {
                                     }
                                 }
 
+                                if !entry.backups.is_empty() {
+                                    theme::badge(
+                                        ui,
+                                        &format!(
+                                            "{} file{} backed up",
+                                            entry.backups.len(),
+                                            if entry.backups.len() == 1 { "" } else { "s" }
+                                        ),
+                                        theme::GREEN,
+                                        theme::GREEN_SOFT,
+                                    );
+                                }
+
                                 ui.label(
                                     RichText::new(&entry.created_at)
                                         .size(11.0)
@@ -1513,7 +1644,8 @@ impl ItGaiApp {
                                         |ui| {
                                             let can_undo =
                                                 entry.reversibility != "irreversible"
-                                                    && !entry.undo_command.trim().is_empty();
+                                                    && (!entry.undo_command.trim().is_empty()
+                                                        || !entry.backups.is_empty());
                                             if ui
                                                 .add_enabled(
                                                     can_undo,
@@ -1541,12 +1673,22 @@ impl ItGaiApp {
                                     .size(13.0)
                                     .color(theme::TEXT_PRIMARY),
                             );
-                            ui.label(
-                                RichText::new(format!("$ {}", entry.command))
-                                    .monospace()
-                                    .size(11.5)
-                                    .color(theme::ACCENT),
-                            );
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("$ {}", entry.command))
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(theme::ACCENT),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("Copy").clicked() {
+                                            ui.ctx().copy_text(entry.command.clone());
+                                        }
+                                    },
+                                );
+                            });
 
                             egui::CollapsingHeader::new(
                                 RichText::new(format!("Output (exit {})", entry.exit_code))
@@ -1908,6 +2050,27 @@ impl ItGaiApp {
                             let _ = tx.send(WorkerEvent::ProfileRefreshed(fresh));
                             repaint_ctx.request_repaint();
                         });
+                    }
+                    if ui
+                        .button("Copy Report")
+                        .on_hover_text("Copy a redacted system & recent-log diagnostic bundle")
+                        .clicked()
+                    {
+                        let raw = format!(
+                            "# IT gAI Diagnostic Bundle\n\n## Machine Profile\n{}\n## Live Health\nCPU {:.0}% | RAM {:.1}/{:.1} GB ({:.0}%) | Disk {:.1} GB free ({:.0}% used) | GPU: {}\n\n## Recent IT gAI Commands\n{}\n",
+                            self.profile.to_prompt_context(),
+                            self.pulse.cpu_pct,
+                            self.pulse.ram_used_gb,
+                            self.pulse.ram_total_gb,
+                            self.pulse.ram_pct,
+                            self.pulse.disk_free_gb,
+                            self.pulse.disk_used_pct,
+                            self.pulse.gpu_summary,
+                            self.audit_store.recent_actions_prompt_context(10)
+                        );
+                        let (clean, _) = redact_secrets(&raw);
+                        ctx.copy_text(clean);
+                        self.toast = Some("Copied redacted system report".into());
                     }
                 });
             });
@@ -2866,7 +3029,7 @@ fn render_model_picker(
     changed
 }
 
-fn render_formatted_text(ui: &mut egui::Ui, text: &str) {
+fn render_formatted_text(ui: &mut egui::Ui, text: &str, copy_toast: &mut Option<String>) {
     let mut in_code = false;
     let mut code_buf = String::new();
     let mut prose_buf = String::new();
@@ -2883,8 +3046,9 @@ fn render_formatted_text(ui: &mut egui::Ui, text: &str) {
         buf.clear();
     };
 
-    let flush_code = |ui: &mut egui::Ui, buf: &mut String| {
+    let flush_code = |ui: &mut egui::Ui, buf: &mut String, copy_toast: &mut Option<String>| {
         if !buf.trim().is_empty() {
+            let snippet = buf.trim_end().to_string();
             egui::Frame::new()
                 .fill(theme::BG_SURFACE)
                 .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
@@ -2892,8 +3056,27 @@ fn render_formatted_text(ui: &mut egui::Ui, text: &str) {
                 .inner_margin(Margin::symmetric(10, 8))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Copy")
+                                            .size(10.5)
+                                            .color(theme::TEXT_MUTED),
+                                    )
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::NONE),
+                                )
+                                .clicked()
+                            {
+                                ui.ctx().copy_text(snippet.clone());
+                                *copy_toast = Some("Copied snippet".into());
+                            }
+                        });
+                    });
                     ui.label(
-                        RichText::new(buf.trim_end())
+                        RichText::new(&snippet)
                             .monospace()
                             .size(12.0)
                             .color(theme::TEXT_PRIMARY),
@@ -2906,7 +3089,7 @@ fn render_formatted_text(ui: &mut egui::Ui, text: &str) {
     for line in text.lines() {
         if line.trim_start().starts_with("```") {
             if in_code {
-                flush_code(ui, &mut code_buf);
+                flush_code(ui, &mut code_buf, copy_toast);
                 in_code = false;
             } else {
                 flush_prose(ui, &mut prose_buf);
@@ -2921,7 +3104,7 @@ fn render_formatted_text(ui: &mut egui::Ui, text: &str) {
         }
     }
     if in_code {
-        flush_code(ui, &mut code_buf);
+        flush_code(ui, &mut code_buf, copy_toast);
     } else {
         flush_prose(ui, &mut prose_buf);
     }
