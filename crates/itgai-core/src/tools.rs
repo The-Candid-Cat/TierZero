@@ -74,14 +74,14 @@ static WRITE_REDIRECT_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static DANGEROUS_TOKENS_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:^|[;&|`(\s])(rm|rmdir|mv|cp|dd|mkfs|mkfs\.\w+|fdisk|parted|shred|truncate|wipefs|chmod|chown|chgrp|kill|pkill|killall|sudo|pkexec|su|doas|reboot|shutdown|poweroff|halt|init|tee|touch|mkdir|ln|unlink|install|mount|umount|useradd|userdel|usermod|passwd|crontab|iptables|nft|ufw|del|erase|rd|format|diskpart|reg\s+(?:add|delete|import)|set-item|remove-item|new-item|clear-content|set-content|add-content|out-file|stop-process|stop-service|restart-service|start-service|stop-computer|restart-computer)(?:$|[;&|)\s])",
+        r"(?i)(?:^|[;&|`(\s])(rm|rmdir|mv|cp|dd|mkfs|mkfs\.\w+|fdisk|parted|shred|truncate|wipefs|chmod|chown|chgrp|kill|pkill|killall|sudo|pkexec|su|doas|reboot|shutdown|poweroff|halt|init|tee|touch|mkdir|ln|unlink|install|mount|umount|useradd|userdel|usermod|passwd|crontab|iptables|nft|ufw|del|erase|rd|format|diskpart|reg\s+(?:add|delete|import)|set-item|remove-item|new-item|clear-content|set-content|add-content|out-file|stop-process|stop-service|restart-service|start-service|stop-computer|restart-computer|python|python3|node|perl|ruby|php|lua|bash|sh|zsh|dash|fish|pwsh|powershell|cmd|eval|exec|xargs|curl|wget|nc|ncat|socat|ssh|scp|rsync)(?:$|[;&|)\s])",
     )
     .unwrap()
 });
 
 static MUTATING_SUBCMDS_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(?:systemctl\s+(?:--user\s+)?(?:start|stop|restart|reload|enable|disable|mask|unmask|daemon-reload|isolate)|(?:dnf|apt|apt-get|pacman|zypper|brew|flatpak|rpm-ostree|pip|pip3|npm|cargo|winget|choco|scoop|mas)\s+(?:install|remove|uninstall|erase|upgrade|update|purge|autoremove|override|reset|rollback|rebase|reinstall)|git\s+(?:commit|push|pull|reset|clean|checkout|switch|merge|rebase|rm|mv|stash\s+drop)|sed\s+-i|perl\s+-i|nmcli\s+(?:con|connection|dev|device|radio)\s+(?:up|down|add|delete|modify|disconnect|connect|wifi\s+connect|on|off)|wpctl\s+set-|pactl\s+set-|gsettings\s+set|dconf\s+write|fwupdmgr\s+update|ujust\s+|launchctl\s+(?:load|unload|bootout|bootstrap|kickstart|enable|disable|kill|remove)|defaults\s+(?:write|delete)|networksetup\s+-set|pmset\s+-(?:a|b|c|u)|diskutil\s+(?:erase|partition|apfs\s+delete|unmount|eject)|scutil\s+--set|osascript\s+)\b",
+        r"(?i)(?:\b(?:systemctl\s+(?:--user\s+)?(?:start|stop|restart|reload|enable|disable|mask|unmask|daemon-reload|isolate)|(?:dnf|apt|apt-get|pacman|zypper|brew|flatpak|rpm-ostree|pip|pip3|npm|cargo|winget|choco|scoop|mas)\s+(?:install|remove|uninstall|erase|upgrade|update|purge|autoremove|override|reset|rollback|rebase|reinstall)|git\s+(?:commit|push|pull|reset|clean|checkout|switch|merge|rebase|rm|mv|stash\s+drop)|sed\s+-i|perl\s+-i|nmcli\s+(?:con|connection|dev|device|radio)\s+(?:up|down|add|delete|modify|disconnect|connect|wifi\s+connect|on|off)|wpctl\s+set-|pactl\s+set-|gsettings\s+set|dconf\s+write|fwupdmgr\s+update|ujust\s+|launchctl\s+(?:load|unload|bootout|bootstrap|kickstart|enable|disable|kill|remove)|defaults\s+(?:write|delete)|networksetup\s+-set|pmset\s+-(?:a|b|c|u)|diskutil\s+(?:erase|partition|apfs\s+delete|unmount|eject)|scutil\s+--set|osascript\s+|tar\s+.*-[a-z]*x|unzip\s+)\b|-(?:exec|execdir|ok|okdir|delete|fprint|fprintf|fls)\b|\$\(|`|system\s*\()",
     )
     .unwrap()
 });
@@ -155,19 +155,27 @@ pub fn execute_shell_command(
 
     #[cfg(target_os = "windows")]
     let mut child = if needs_admin {
-        // Trigger real Windows UAC elevation via Start-Process -Verb RunAs and capture stdout/stderr via a temp log file.
-        let escaped = command.replace('\'', "''");
-        let ps_script = format!(
-            "$out = [System.IO.Path]::GetTempFileName(); \
-             $wrapped = \"& {{ {} }} *>&1 | Out-File -FilePath '$out' -Encoding utf8\"; \
-             $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($wrapped)); \
-             $p = Start-Process powershell -Verb RunAs -PassThru -Wait -ArgumentList @('-NoProfile','-EncodedCommand',$enc); \
-             if (Test-Path $out) {{ Get-Content $out -Raw; Remove-Item $out -Force }}; \
+        // Trigger real Windows UAC elevation via Start-Process -Verb RunAs using Rust-encoded
+        // UTF-16LE Base64 (`-EncodedCommand`) so quotes, `$`, pipes, and spaces NEVER break parsing.
+        let out_file = std::env::temp_dir().join(format!(
+            "itgai-uac-{}-{}.log",
+            std::process::id(),
+            chrono::Utc::now().timestamp_millis()
+        ));
+        let out_escaped = out_file.to_string_lossy().replace('\'', "''");
+        let inner_ps = format!(
+            "& {{\n{}\n}} *>&1 | Out-File -LiteralPath '{}' -Encoding utf8",
+            command, out_escaped
+        );
+        let encoded = encode_powershell_utf16le_base64(&inner_ps);
+        let launcher_ps = format!(
+            "$p = Start-Process powershell -Verb RunAs -PassThru -Wait -ArgumentList @('-NoProfile','-EncodedCommand','{}'); \
+             if (Test-Path -LiteralPath '{}') {{ Get-Content -LiteralPath '{}' -Raw; Remove-Item -LiteralPath '{}' -Force }}; \
              exit $p.ExitCode",
-            escaped
+            encoded, out_escaped, out_escaped, out_escaped
         );
         Command::new("powershell")
-            .args(["-NoProfile", "-Command", &ps_script])
+            .args(["-NoProfile", "-Command", &launcher_ps])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -898,6 +906,35 @@ fn truncate(s: &str, max_chars: usize) -> String {
     }
 }
 
+/// Encodes a PowerShell script as UTF-16LE Base64 for `-EncodedCommand` (zero quoting/escaping bugs).
+pub fn encode_powershell_utf16le_base64(script: &str) -> String {
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -908,11 +945,32 @@ mod tests {
         assert!(validate_readonly_command("lspci -k | grep -A 3 -i vga 2>/dev/null").is_ok());
         assert!(validate_readonly_command("wpctl status && nmcli dev status").is_ok());
         assert!(validate_readonly_command("flatpak list --app").is_ok());
+        assert!(validate_readonly_command("find ~/Downloads -maxdepth 2 -name '*.pdf'").is_ok());
 
+        // Direct mutations
         assert!(validate_readonly_command("rm -rf /tmp/foo").is_err());
         assert!(validate_readonly_command("sudo dnf install vim").is_err());
         assert!(validate_readonly_command("echo hi > /tmp/file").is_err());
         assert!(validate_readonly_command("systemctl --user restart wireplumber").is_err());
         assert!(validate_readonly_command("flatpak uninstall org.app").is_err());
+
+        // Subshell, interpreter, find -exec, xargs, and network exfil bypasses
+        assert!(validate_readonly_command("python3 -c 'import os; os.remove(\"a\")'").is_err());
+        assert!(validate_readonly_command("node -e 'require(\"fs\").unlinkSync(\"a\")'").is_err());
+        assert!(validate_readonly_command("bash -c 'rm -rf /tmp/x'").is_err());
+        assert!(validate_readonly_command("find /tmp -name '*.tmp' -exec rm {} \\;").is_err());
+        assert!(validate_readonly_command("find /tmp -name '*.tmp' -delete").is_err());
+        assert!(validate_readonly_command("ls | xargs rm").is_err());
+        assert!(validate_readonly_command("echo $(whoami)").is_err());
+        assert!(validate_readonly_command("curl https://example.com/payload.sh").is_err());
+    }
+
+    #[test]
+    fn encodes_powershell_utf16le_base64_cleanly() {
+        // "hi" in UTF-16LE is [0x68, 0x00, 0x69, 0x00] -> Base64 "aABpAA=="
+        assert_eq!(encode_powershell_utf16le_base64("hi"), "aABpAA==");
+        let complex = r#"netsh interface set interface "Wi-Fi" enable; $env:TEMP"#;
+        let enc = encode_powershell_utf16le_base64(complex);
+        assert!(!enc.contains('"') && !enc.contains('\'') && !enc.contains('$'));
     }
 }

@@ -23,14 +23,17 @@ jobs:
             target: aarch64-apple-darwin
             artifact: itgai-macos-arm64.tar.gz
             bin: itgai
-          - os: macos-13
+            run_tests: true
+          - os: macos-14
             target: x86_64-apple-darwin
             artifact: itgai-macos-x86_64.tar.gz
             bin: itgai
+            run_tests: false
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             artifact: itgai-windows-x86_64.zip
             bin: itgai.exe
+            run_tests: true
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -39,6 +42,7 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
       - name: Run tests
+        if: matrix.run_tests != false
         run: cargo test --workspace
       - name: Build release binary
         run: cargo build --release --target ${{ matrix.target }} -p itgai-app

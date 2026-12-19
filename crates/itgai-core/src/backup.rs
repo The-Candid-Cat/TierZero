@@ -17,13 +17,18 @@ pub struct FileBackupRecord {
 /// Scans a shell command for existing regular files referenced in it, copies them into
 /// `~/.config/itgai/backups/`, and returns the backup manifest so Undo can restore exact bytes.
 pub fn snapshot_files_in_command(command: &str) -> Vec<FileBackupRecord> {
+    let root = AppConfig::data_dir().join("backups");
+    snapshot_files_in_command_to_dir(command, &root)
+}
+
+pub fn snapshot_files_in_command_to_dir(command: &str, backup_root: &Path) -> Vec<FileBackupRecord> {
     let candidates = extract_existing_file_paths(command);
     if candidates.is_empty() {
         return Vec::new();
     }
 
     let stamp = Utc::now().format("%Y%m%d_%H%M%S_%3f").to_string();
-    let dir = AppConfig::data_dir().join("backups").join(stamp);
+    let dir = backup_root.join(stamp);
     if fs::create_dir_all(&dir).is_err() {
         return Vec::new();
     }
@@ -115,8 +120,12 @@ fn extract_existing_file_paths(command: &str) -> Vec<PathBuf> {
         {
             continue;
         }
-        // Only snapshot user files or writable config files (skip read-only system dirs)
-        let is_user_or_cfg = s.starts_with(&home_str) || s.starts_with("/etc/") || s.starts_with("/tmp/");
+        // Only snapshot user files, writable config files, or OS temp files (Linux /tmp, macOS /var/folders, Windows %TEMP%)
+        let temp_str = std::env::temp_dir().to_string_lossy().to_string();
+        let is_user_or_cfg = s.starts_with(&home_str)
+            || s.starts_with(&temp_str)
+            || s.starts_with("/etc/")
+            || s.starts_with("/tmp/");
         if !is_user_or_cfg {
             continue;
         }
@@ -135,11 +144,14 @@ mod tests {
 
     #[test]
     fn snapshots_and_restores_modified_file() {
-        let tmp = std::env::temp_dir().join(format!("itgai-bak-test-{}.conf", std::process::id()));
+        let base_tmp = std::env::temp_dir().join(format!("itgai-bak-suite-{}", std::process::id()));
+        let backup_root = base_tmp.join("backups");
+        let _ = fs::create_dir_all(&base_tmp);
+        let tmp = base_tmp.join("sample.conf");
         fs::write(&tmp, "original=true\n").unwrap();
 
         let cmd = format!("sed -i 's/true/false/' {}", tmp.display());
-        let backups = snapshot_files_in_command(&cmd);
+        let backups = snapshot_files_in_command_to_dir(&cmd, &backup_root);
         assert_eq!(backups.len(), 1);
 
         // Simulate edit
@@ -151,6 +163,6 @@ mod tests {
         assert_eq!(restored.len(), 1);
         assert_eq!(fs::read_to_string(&tmp).unwrap(), "original=true\n");
 
-        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_dir_all(&base_tmp);
     }
 }

@@ -2,7 +2,7 @@
 
 **A 12 MB pure-Rust desktop IT technician that lives in the corner of your screen, reads real crash logs silently, remembers every past fix on your PC, and backs up files so you can 1-click Undo.**
 
-*Linux (including immutable distros like Bluefin / Bazzite / Silverblue) · macOS · Windows*
+*Linux (daily-driven on immutable distros like Bluefin / Bazzite / Silverblue) · macOS & Windows (experimental beta — testers welcome)*
 
 > Stop paying $100/mo for 800 MB Electron screen-watching agents or pasting screenshots into forgetful browser chats every time your mic, audio, Wi-Fi, or GPU breaks.
 
