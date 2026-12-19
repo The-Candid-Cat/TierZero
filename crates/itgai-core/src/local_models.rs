@@ -197,9 +197,8 @@ fn fetch_gemini_live(client: &Client, key: &str) -> Vec<String> {
         })
         .unwrap_or_default();
 
-    // Prefer newest generation flash/flash-lite first (highest version, stable over exp/preview)
+    // Sort newest first; return full catalog so live search in the UI finds any model
     models.sort_by(|a, b| score_gemini_model(b).cmp(&score_gemini_model(a)));
-    models.truncate(10);
     models
 }
 
@@ -254,7 +253,6 @@ fn fetch_anthropic_live(client: &Client, key: &str) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default();
-    // Prioritize newest Sonnet, then Haiku, then Opus
     models.sort_by_key(|m| {
         if m.contains("sonnet") {
             0
@@ -264,7 +262,6 @@ fn fetch_anthropic_live(client: &Client, key: &str) -> Vec<String> {
             2
         }
     });
-    models.truncate(10);
     models
 }
 
@@ -305,7 +302,7 @@ fn fetch_openai_live(client: &Client, key: &str) -> Vec<String> {
         })
         .unwrap_or_default();
     models.sort_by(|a, b| b.0.cmp(&a.0));
-    models.into_iter().map(|(_, id)| id).take(10).collect()
+    models.into_iter().map(|(_, id)| id).collect()
 }
 
 fn fetch_openrouter_live(client: &Client, key: &str) -> Vec<String> {
@@ -319,20 +316,39 @@ fn fetch_openrouter_live(client: &Client, key: &str) -> Vec<String> {
     let Ok(val) = resp.json::<Value>() else {
         return Vec::new();
     };
-    val["data"]
+    let mut models: Vec<String> = val["data"]
         .as_array()
         .map(|arr| {
             arr.iter()
                 .filter_map(|m| m["id"].as_str().map(|s| s.to_string()))
-                .filter(|id| {
-                    id.starts_with("anthropic/claude")
-                        || id.starts_with("google/gemini")
-                        || id.starts_with("openai/gpt")
-                })
-                .take(10)
                 .collect()
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+
+    // Put popular flagship & :free models at the top for empty-search quick-picks;
+    // keep the entire catalog searchable!
+    models.sort_by_key(|id| {
+        let l = id.to_lowercase();
+        if l.starts_with("anthropic/claude-sonnet") || l.starts_with("anthropic/claude-haiku") {
+            0
+        } else if l.starts_with("google/gemini-") && l.ends_with(":free") {
+            1
+        } else if l.starts_with("openai/gpt-4") || l.starts_with("openai/gpt-5") {
+            2
+        } else if l.ends_with(":free") {
+            3
+        } else if l.starts_with("anthropic/")
+            || l.starts_with("google/")
+            || l.starts_with("openai/")
+            || l.starts_with("deepseek/")
+            || l.starts_with("qwen/")
+        {
+            4
+        } else {
+            5
+        }
+    });
+    models
 }
 
 pub fn normalize_base_url(raw: &str) -> String {

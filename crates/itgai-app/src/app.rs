@@ -2117,18 +2117,57 @@ impl ItGaiApp {
 
                                     if is_editing {
                                         ui.add_space(6.0);
+                                        ui.horizontal(|ui| {
+                                            let w = (ui.available_width() - 62.0).max(120.0);
+                                            theme::input_frame().show(ui, |ui| {
+                                                ui.set_width(w - 24.0);
+                                                theme::clean_text_edit(
+                                                    ui,
+                                                    "edit_saved_model_id",
+                                                    &mut self.editing_model_draft,
+                                                    "Search models or type model ID (e.g. free, sonnet, deepseek)…",
+                                                    None,
+                                                    false,
+                                                );
+                                            });
+                                            if ui.button("Save").clicked()
+                                                && !self.editing_model_draft.trim().is_empty()
+                                            {
+                                                apply_model_change = Some((
+                                                    m.id.clone(),
+                                                    self.editing_model_draft.trim().to_string(),
+                                                ));
+                                            }
+                                        });
+                                        ui.add_space(5.0);
                                         if self.is_fetching_edit_models {
                                             ui.horizontal(|ui| {
                                                 ui.spinner();
                                                 ui.label(
-                                                    RichText::new("Fetching available models…")
+                                                    RichText::new("Fetching catalog…")
                                                         .size(11.5)
                                                         .color(theme::TEXT_MUTED),
                                                 );
                                             });
                                         } else if !self.editing_model_choices.is_empty() {
+                                            let (matches, total_matches) = filter_model_catalog(
+                                                &self.editing_model_choices,
+                                                &self.editing_model_draft,
+                                                8,
+                                            );
+                                            if total_matches > matches.len() {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "Showing {} of {} models — type above to filter",
+                                                        matches.len(),
+                                                        total_matches
+                                                    ))
+                                                    .size(10.8)
+                                                    .color(theme::TEXT_MUTED),
+                                                );
+                                            }
                                             ui.horizontal_wrapped(|ui| {
-                                                for choice in self.editing_model_choices.clone() {
+                                                for choice in matches {
                                                     let active = choice == m.model_name;
                                                     if theme::header_pill(
                                                         ui,
@@ -2145,29 +2184,6 @@ impl ItGaiApp {
                                                 }
                                             });
                                         }
-                                        ui.add_space(6.0);
-                                        ui.horizontal(|ui| {
-                                            let w = (ui.available_width() - 62.0).max(120.0);
-                                            theme::input_frame().show(ui, |ui| {
-                                                ui.set_width(w - 24.0);
-                                                theme::clean_text_edit(
-                                                    ui,
-                                                    "edit_saved_model_id",
-                                                    &mut self.editing_model_draft,
-                                                    "Custom model ID…",
-                                                    None,
-                                                    false,
-                                                );
-                                            });
-                                            if ui.button("Save").clicked()
-                                                && !self.editing_model_draft.trim().is_empty()
-                                            {
-                                                apply_model_change = Some((
-                                                    m.id.clone(),
-                                                    self.editing_model_draft.trim().to_string(),
-                                                ));
-                                            }
-                                        });
                                     }
                                 });
                             ui.add_space(4.0);
@@ -2380,17 +2396,42 @@ impl ItGaiApp {
                                     ui,
                                     "add_api_model",
                                     &mut self.new_api_model,
-                                    "Model ID (auto-filled, editable)",
+                                    "Search models or enter ID (e.g. sonnet, free, deepseek)…",
                                     None,
                                     false,
                                 );
                             });
 
                             if !self.fetched_remote_models.is_empty() {
+                                let (matches, total_matches) = filter_model_catalog(
+                                    &self.fetched_remote_models,
+                                    &self.new_api_model,
+                                    8,
+                                );
                                 ui.add_space(4.0);
+                                if total_matches > matches.len() {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Showing {} of {} models — type in Model box to filter",
+                                            matches.len(),
+                                            total_matches
+                                        ))
+                                        .size(10.8)
+                                        .color(theme::TEXT_MUTED),
+                                    );
+                                }
                                 ui.horizontal_wrapped(|ui| {
-                                    for m in self.fetched_remote_models.clone() {
-                                        if ui.small_button(&m).clicked() {
+                                    for m in matches {
+                                        let active = m == self.new_api_model.trim();
+                                        if theme::header_pill(
+                                            ui,
+                                            &m,
+                                            active,
+                                            theme::GREEN,
+                                            theme::GREEN_SOFT,
+                                        )
+                                        .clicked()
+                                        {
                                             self.new_api_model = m;
                                         }
                                     }
@@ -2737,6 +2778,33 @@ impl eframe::App for ItGaiApp {
                 ActiveTab::Settings => self.render_settings_tab(ctx, ui),
             });
     }
+}
+
+/// Filters a provider's model catalog by multi-word query (e.g. `"gemini free"`).
+/// When the input is empty or already an exact match, shows top quick-picks cleanly.
+fn filter_model_catalog(
+    catalog: &[String],
+    query: &str,
+    max_chips: usize,
+) -> (Vec<String>, usize) {
+    let trimmed = query.trim().to_lowercase();
+    let is_exact_match = !trimmed.is_empty()
+        && catalog.iter().any(|m| m.to_lowercase() == trimmed);
+    if trimmed.is_empty() || is_exact_match {
+        let picks: Vec<String> = catalog.iter().take(max_chips).cloned().collect();
+        return (picks, catalog.len());
+    }
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let matched: Vec<String> = catalog
+        .iter()
+        .filter(|m| {
+            let ml = m.to_lowercase();
+            tokens.iter().all(|t| ml.contains(t))
+        })
+        .cloned()
+        .collect();
+    let total = matched.len();
+    (matched.into_iter().take(max_chips).collect(), total)
 }
 
 fn render_model_picker(
