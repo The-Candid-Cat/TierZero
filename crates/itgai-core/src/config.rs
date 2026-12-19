@@ -5,7 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 
 pub const DEFAULT_CLAUDE_MODEL: &str = "claude-sonnet-4-6";
-pub const DEFAULT_GEMINI_MODEL: &str = "gemini-2.5-flash";
+pub const DEFAULT_GEMINI_MODEL: &str = "gemini-3.5-flash-lite";
 pub const DEFAULT_OPENAI_MODEL: &str = "gpt-4.1";
 pub const DEFAULT_OPENROUTER_MODEL: &str = "anthropic/claude-sonnet-4.6";
 
@@ -174,6 +174,17 @@ impl AppConfig {
                         base_url: String::new(),
                         model_name: DEFAULT_CLAUDE_MODEL.into(),
                     });
+                    let _ = cfg.save();
+                }
+                // Upgrade deprecated gemini-2.5-flash entries automatically
+                let mut migrated = false;
+                for m in &mut cfg.models {
+                    if m.provider == ProviderKind::Gemini && m.model_name == "gemini-2.5-flash" {
+                        m.model_name = DEFAULT_GEMINI_MODEL.into();
+                        migrated = true;
+                    }
+                }
+                if migrated {
                     let _ = cfg.save();
                 }
                 if cfg.shell_history_days == 0 {

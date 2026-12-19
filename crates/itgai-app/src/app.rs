@@ -514,7 +514,7 @@ impl ItGaiApp {
                         Err(err) => {
                             self.messages.push(ChatMessage {
                                 role: ChatRole::Assistant,
-                                text: format!("Claude error:\n\n```\n{}\n```", err),
+                                text: format!("Model error:\n\n```\n{}\n```", err),
                                 reasoning: None,
                                 model_used: Some("Error".into()),
                                 tool_traces: Vec::new(),
