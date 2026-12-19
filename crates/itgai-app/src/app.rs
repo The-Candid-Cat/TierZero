@@ -2042,6 +2042,7 @@ impl ItGaiApp {
                     } else {
                         let mut remove_id: Option<String> = None;
                         let mut start_edit: Option<ModelEntry> = None;
+                        let mut reuse_key_from: Option<ModelEntry> = None;
                         let mut apply_model_change: Option<(String, String)> = None;
                         let mut close_edit = false;
 
@@ -2085,6 +2086,16 @@ impl ItGaiApp {
                                             |ui| {
                                                 if ui.small_button("Remove").clicked() {
                                                     remove_id = Some(m.id.clone());
+                                                }
+                                                if !m.is_local()
+                                                    && ui
+                                                        .small_button("+ Reuse key")
+                                                        .on_hover_text(
+                                                            "Add another model using this same API key",
+                                                        )
+                                                        .clicked()
+                                                {
+                                                    reuse_key_from = Some(m.clone());
                                                 }
                                                 if ui
                                                     .small_button(if is_editing {
@@ -2193,6 +2204,23 @@ impl ItGaiApp {
                             }
                             self.editing_model_id = None;
                             self.editing_model_choices.clear();
+                        }
+                        if let Some(m) = reuse_key_from {
+                            self.add_model_tab = AddModelTab::ApiKey;
+                            self.new_api_provider = m.provider;
+                            self.new_api_key = m.api_key.clone();
+                            self.new_api_name = format!("{} (2)", m.name);
+                            self.new_api_model.clear();
+                            self.last_probed_key = m.api_key.clone();
+                            self.is_fetching_remote = true;
+                            let tx = self.tx.clone();
+                            let rctx = ctx.clone();
+                            thread::spawn(move || {
+                                let list = fetch_provider_models(m.provider, &m.api_key);
+                                let _ = tx.send(WorkerEvent::RemoteModelsFetched(list));
+                                rctx.request_repaint();
+                            });
+                            self.toast = Some("Key pre-filled below — pick another model & name".into());
                         }
                         if let Some(id) = remove_id {
                             if self.editing_model_id.as_deref() == Some(id.as_str()) {

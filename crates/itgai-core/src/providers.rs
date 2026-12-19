@@ -1,5 +1,5 @@
 use crate::config::{ModelEntry, ProviderKind};
-use crate::local_models::{fetch_provider_models, resolve_local_v1_url};
+use crate::local_models::resolve_local_v1_url;
 use crate::memory::NewMemoryEntry;
 use crate::tools::ProposedAction;
 use anyhow::{anyhow, Result};
@@ -313,72 +313,27 @@ fn call_gemini(
         }]);
     }
 
-    let mut model_id = model
-        .model_name
-        .trim()
-        .trim_start_matches("models/")
-        .to_string();
-    let mut payload = Value::Null;
-    let mut fallback_candidates: Vec<String> = Vec::new();
-    let mut tried = vec![model_id.clone()];
+    let model_id = model.model_name.trim().trim_start_matches("models/");
+    let url = format!(
+        "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
+        model_id
+    );
+    let resp = client
+        .post(&url)
+        .header("x-goog-api-key", model.api_key.trim())
+        .header("content-type", "application/json")
+        .json(&body)
+        .send()?;
 
-    for attempt in 0..7 {
-        let url = format!(
-            "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
-            model_id
-        );
-        let resp = client
-            .post(&url)
-            .header("x-goog-api-key", model.api_key.trim())
-            .header("content-type", "application/json")
-            .json(&body)
-            .send()?;
+    let status = resp.status();
+    let payload: Value = resp
+        .json()
+        .map_err(|e| anyhow!("Gemini response error (HTTP {}): {}", status, e))?;
 
-        let status = resp.status();
-        payload = resp
-            .json()
-            .map_err(|e| anyhow!("Gemini response error (HTTP {}): {}", status, e))?;
-
-        if status.is_success() {
-            break;
-        }
+    if !status.is_success() {
         let err_msg = payload["error"]["message"]
             .as_str()
             .unwrap_or("Gemini API error");
-
-        // Self-heal on 404 (deprecated), 503 (overload), or 429 (quota/free-tier limit: 0)
-        let retryable = status == reqwest::StatusCode::NOT_FOUND
-            || status == reqwest::StatusCode::SERVICE_UNAVAILABLE
-            || status == reqwest::StatusCode::TOO_MANY_REQUESTS;
-        if retryable && attempt < 6 {
-            if fallback_candidates.is_empty() {
-                fallback_candidates = fetch_provider_models(ProviderKind::Gemini, &model.api_key);
-            }
-            // If this key specifically hit `limit: 0` (no quota on paid tier), step down directly
-            // to flash/hydrogen/flash-lite instead of wasting retries on other paid-tier models.
-            let is_zero_quota = err_msg.contains("limit: 0");
-            let next = if is_zero_quota {
-                fallback_candidates
-                    .iter()
-                    .find(|m| {
-                        let l = m.to_lowercase();
-                        !tried.contains(*m)
-                            && (l.contains("flash") || l.contains("hydrogen"))
-                    })
-                    .or_else(|| fallback_candidates.iter().find(|m| !tried.contains(*m)))
-                    .cloned()
-            } else {
-                fallback_candidates
-                    .iter()
-                    .find(|m| !tried.contains(*m))
-                    .cloned()
-            };
-            if let Some(next_id) = next {
-                tried.push(next_id.clone());
-                model_id = next_id;
-                continue;
-            }
-        }
         return Err(anyhow!("Gemini ({}): {}", status, err_msg));
     }
 
