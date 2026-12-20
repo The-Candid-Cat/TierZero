@@ -69,8 +69,8 @@ Grab the latest binary for **Linux**, **macOS (Apple Silicon & Intel)**, or **Wi
 
 ### Option 2: Build from Source (Rust 1.85+)
 ```bash
-git clone https://github.com/The-Candid-Cat/IT-gAI.git
-cd IT-gAI
+git clone https://github.com/The-Candid-Cat/TierZero.git
+cd TierZero
 cargo build --release -p tierzero-app
 
 # Launch the desktop widget
@@ -91,7 +91,7 @@ On GNOME Wayland (Bluefin / Fedora / Ubuntu), open **Settings → App Menu Short
 
 TierZero is **100% free & MIT open-source** when you bring your own API key or run a local Ollama / LM Studio model.
 
-Don't know what an API key is and want a zero-setup hosted version (no monthly subscription)? Star the repo and leave a note in [Issues](https://github.com/The-Candid-Cat/IT-gAI/issues) — if there's real demand, I'll ship it next.
+Don't know what an API key is and want a zero-setup hosted version (no monthly subscription)? Star the repo and leave a note in [Issues](https://github.com/The-Candid-Cat/TierZero/issues) — if there's real demand, I'll ship it next.
 
 ---
 
