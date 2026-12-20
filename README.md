@@ -1,6 +1,6 @@
 # TierZero
 
-**A 12 MB pure-Rust desktop IT technician that lives in the corner of your screen, reads real crash logs silently, remembers every past fix on your PC, and backs up files so you can 1-click Undo.**
+**A 12 MB pure-Rust desktop IT technician that stays out of your way, reads real crash logs silently, remembers every past fix on your PC, and backs up files so you can 1-click Undo.**
 
 *Linux (daily-driven on immutable distros like Bluefin / Bazzite / Silverblue) · macOS & Windows (experimental beta — testers welcome)*
 
@@ -33,7 +33,7 @@
 - **Read-Only First + Editable Approval Cards + Cascade Undo:** Strictly read-only diagnostic commands run automatically (hardened guard blocking subshells, interpreters, and mutations). State-changing fixes always snapshot touched files into `~/.config/tierzero/backups/`, show a plain-English Approval Card (with stark Point-of-No-Return warnings for irreversible actions), and support **any-step Cascade Undo**.
 - **Privacy First:** Locally scrubs API keys (`sk-ant-`, `sk-`, `AIza`, `AQ.`, `ghp_`, `AKIA`), Bearer tokens, JWTs, PEM blocks, and passwords before anything leaves your PC.
 - **Multi-Model & Local AI Routing:** Connect any number of API keys (Claude, Gemini, OpenAI, OpenRouter with live searchable catalogs) or local Ollama / LM Studio models — and assign different models to Read-Only Checks, Reasoning & Fixes, Irreversible Safety Review, and Memory Summaries.
-- **Corner Mini Mode, Global Wake & Passive Watcher:** Collapse into a tiny floating corner pill, wake from anywhere with `tierzero --toggle` (1-click `Super+Alt+T` bind on GNOME Wayland), and get quiet native notifications only when a real crash, CPU spike, or disk-full alert happens.
+- **Floating Mini Mode, Global Wake & Passive Watcher:** Collapse into a tiny floating status pill (with Always-on-Top `Pin`), wake from anywhere with `tierzero --toggle` (1-click `Super+Alt+T` bind on GNOME Wayland), and get quiet native notifications only when a real crash, CPU spike, or disk-full alert happens.
 
 ---
 
