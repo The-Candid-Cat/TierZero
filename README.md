@@ -56,7 +56,7 @@
 │  ├── tools.rs         Hardened read-only guard + pkexec/UAC/osascript   │
 │  ├── shell_history.rs Cross-platform bash/zsh/fish/PowerShell reader    │
 │  ├── providers.rs     Anthropic (Prompt Cache), Gemini, OpenAI/Local    │
-│  └── claude.rs        Once-per-chat snapshot + dual Plain/Tech engine   │
+│  └── agent.rs         Once-per-chat snapshot + dual Plain/Tech engine   │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 

@@ -1,6 +1,6 @@
 pub mod audit;
 pub mod backup;
-pub mod claude;
+pub mod agent;
 pub mod config;
 pub mod local_models;
 pub mod memory;
@@ -16,8 +16,8 @@ pub use audit::{
     UndoRunReport,
 };
 pub use backup::{restore_file_backups, snapshot_files_in_command, FileBackupRecord};
-pub use claude::{
-    build_initial_context_snapshot, AgentResponse, ChatMessage, ChatRole, ClaudeEngine,
+pub use agent::{
+    build_initial_context_snapshot, AgentEngine, AgentResponse, ChatMessage, ChatRole,
     CostTracker, PendingAction, ToolTrace,
 };
 pub use config::{

@@ -129,17 +129,17 @@ pub fn build_initial_context_snapshot(
     live_context
 }
 
-pub struct ClaudeEngine {
+pub struct AgentEngine {
     client: Client,
 }
 
-impl Default for ClaudeEngine {
+impl Default for AgentEngine {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl ClaudeEngine {
+impl AgentEngine {
     pub fn new() -> Self {
         let client = Client::builder()
             .timeout(Duration::from_secs(90))
@@ -1473,7 +1473,7 @@ fn build_static_system_prompt(_config: &AppConfig) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_dual_response, ClaudeEngine};
+    use super::{parse_dual_response, AgentEngine};
     use crate::config::RoutingRole;
 
     #[test]
@@ -1490,27 +1490,27 @@ mod tests {
     #[test]
     fn routes_symptoms_and_hardware_to_reasoning_and_simple_lookups_to_readonly() {
         assert_eq!(
-            ClaudeEngine::classify_role("my battery drains fast and laptop gets hot"),
+            AgentEngine::classify_role("my battery drains fast and laptop gets hot"),
             RoutingRole::ReasoningAndFixes
         );
         assert_eq!(
-            ClaudeEngine::classify_role("nvidia gpu fan is loud on idle"),
+            AgentEngine::classify_role("nvidia gpu fan is loud on idle"),
             RoutingRole::ReasoningAndFixes
         );
         assert_eq!(
-            ClaudeEngine::classify_role("bluetooth headphones keep disconnecting"),
+            AgentEngine::classify_role("bluetooth headphones keep disconnecting"),
             RoutingRole::ReasoningAndFixes
         );
         assert_eq!(
-            ClaudeEngine::classify_role("mic volume is super quiet"),
+            AgentEngine::classify_role("mic volume is super quiet"),
             RoutingRole::ReasoningAndFixes
         );
         assert_eq!(
-            ClaudeEngine::classify_role("where are my games stored?"),
+            AgentEngine::classify_role("where are my games stored?"),
             RoutingRole::ReadOnly
         );
         assert_eq!(
-            ClaudeEngine::classify_role("what is my hostname?"),
+            AgentEngine::classify_role("what is my hostname?"),
             RoutingRole::ReadOnly
         );
     }

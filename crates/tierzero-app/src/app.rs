@@ -9,7 +9,7 @@ use tierzero_core::{
     discover_local_models, execute_approved_action, fetch_provider_models, load_shell_history,
     open_path_in_file_manager, read_clipboard_text, redact_secrets, run_machine_xray,
     snapshot_files_in_command, summarize_chat_for_memory, translate_reply_mode_async_helper,
-    AgentResponse, AppConfig, AuditStore, ChatMessage, ChatRole, ClaudeEngine, CommandLogEntry,
+    AgentEngine, AgentResponse, AppConfig, AuditStore, ChatMessage, ChatRole, CommandLogEntry,
     ConversationSummary, CostTracker, HealthPulse, LocalDiscoveryResult, MachineProfile,
     MachineXRay, MemoryEntry, MemoryStore, ModelEntry, NewCommandLog, PendingAction, ProviderKind,
     RoutingRole, ShellHistoryReport, UndoPlan, UndoRunReport,
@@ -456,7 +456,7 @@ impl TierZeroApp {
         let repaint_ctx = ctx.clone();
 
         thread::spawn(move || {
-            let engine = ClaudeEngine::new();
+            let engine = AgentEngine::new();
             let progress_tx = tx.clone();
             let progress_ctx = repaint_ctx.clone();
             let on_progress = move |step: String| {
@@ -568,7 +568,7 @@ impl TierZeroApp {
             });
             let logged_id = logged.map(|l| l.id).unwrap_or(0);
 
-            let engine = ClaudeEngine::new();
+            let engine = AgentEngine::new();
             let progress_tx = tx.clone();
             let progress_ctx = repaint_ctx.clone();
             let on_progress = move |step: String| {
