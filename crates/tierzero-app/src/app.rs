@@ -109,6 +109,7 @@ pub struct TierZeroApp {
     messages: Vec<ChatMessage>,
     input_text: String,
     focus_command_bar: bool,
+    move_cursor_to_end: bool,
     scroll_to_new_question: bool,
     pending_action: Option<PendingAction>,
     active_run_id: u64,
@@ -308,6 +309,7 @@ impl TierZeroApp {
             messages: Vec::new(),
             input_text: String::new(),
             focus_command_bar: true,
+            move_cursor_to_end: false,
             scroll_to_new_question: false,
             pending_action: None,
             active_run_id: 0,
@@ -1236,6 +1238,8 @@ impl TierZeroApp {
                         }
                         self.input_text.push_str(&format!("```\n{}\n```", clean));
                         self.set_toast("Clipboard attached");
+                        self.focus_command_bar = true;
+                        self.move_cursor_to_end = true;
                         if is_home_palette {
                             started_typing_on_home = true;
                         }
@@ -1247,8 +1251,9 @@ impl TierZeroApp {
             }
 
             let box_w = (ui.available_width() - 66.0).max(120.0);
-            // Shared persistent ID so typing on Home transitions seamlessly into Chat without losing focus or characters!
-            let input_id = "main_chat_input";
+            // Truly global Id (not parent-scoped!) so typing on Home transitions seamlessly
+            // into Chat without resetting TextEditState or jumping the cursor back to 0.
+            let global_input_id = egui::Id::new("tierzero_main_chat_input");
             let placeholder = if is_home_palette {
                 "Type anything to start a fresh chat… (Ctrl+K)"
             } else if self.messages.is_empty() {
@@ -1271,17 +1276,31 @@ impl TierZeroApp {
                 .inner_margin(Margin::symmetric(12, 9))
                 .show(ui, |ui| {
                     ui.set_width((box_w - 24.0).max(80.0));
-                    let resp = theme::clean_text_edit(
-                        ui,
-                        input_id,
-                        &mut self.input_text,
-                        placeholder,
-                        Some(1),
-                        false,
-                    );
+                    let is_focused = ui.ctx().memory(|m| m.has_focus(global_input_id));
+                    let mut edit = egui::TextEdit::multiline(&mut self.input_text)
+                        .desired_rows(1)
+                        .id(global_input_id)
+                        .frame(false)
+                        .desired_width(f32::INFINITY);
+                    if !is_focused {
+                        edit = edit.hint_text(
+                            RichText::new(placeholder).color(theme::TEXT_PLACEHOLDER),
+                        );
+                    }
+                    let resp = ui.add(edit);
                     if self.focus_command_bar {
                         resp.request_focus();
                         self.focus_command_bar = false;
+                    }
+                    if self.move_cursor_to_end {
+                        if let Some(mut state) = egui::TextEdit::load_state(ctx, global_input_id) {
+                            let end = egui::text::CCursor::new(self.input_text.chars().count());
+                            state
+                                .cursor
+                                .set_char_range(Some(egui::text::CCursorRange::one(end)));
+                            state.store(ctx, global_input_id);
+                        }
+                        self.move_cursor_to_end = false;
                     }
                     let enter_pressed = resp.has_focus()
                         && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
@@ -1335,6 +1354,8 @@ impl TierZeroApp {
             self.archive_and_clear_chat(ctx);
             self.tab = ActiveTab::Chat;
             self.focus_command_bar = true;
+            self.move_cursor_to_end = true;
+            ctx.request_repaint();
         }
     }
 
@@ -1714,7 +1735,6 @@ impl TierZeroApp {
         let mut approve_clicked = false;
         let mut cancel_clicked = false;
         let mut copy_toast: Option<String> = None;
-        let mut continue_conv_id: Option<i64> = None;
         // Reserve 10px for vertical scrollbar so nothing inside ever clips on the right!
         let panel_w = (ui.available_width() - 10.0).max(200.0);
         let tech_mode = self.config.technical_mode;
@@ -1755,70 +1775,6 @@ impl TierZeroApp {
                                 .color(theme::TEXT_MUTED),
                         );
                     });
-
-                    if !self.conversations.is_empty() {
-                        ui.add_space(22.0);
-                        let inner_w = (panel_w - 28.0).max(140.0);
-                        theme::card_frame(theme::BG_SURFACE).show(ui, |ui| {
-                            ui.set_min_width(inner_w);
-                            ui.set_max_width(inner_w);
-                            ui.label(
-                                RichText::new("CONTINUE A PREVIOUS CHAT")
-                                    .size(10.5)
-                                    .strong()
-                                    .color(theme::TEXT_MUTED),
-                            );
-                            for (i, conv) in self.conversations.iter().take(4).enumerate() {
-                                if i > 0 {
-                                    ui.add_space(4.0);
-                                    ui.separator();
-                                }
-                                ui.add_space(5.0);
-                                ui.horizontal(|ui| {
-                                    ui.vertical(|ui| {
-                                        ui.set_max_width((inner_w - 86.0).max(100.0));
-                                        theme::wrap_label(
-                                            ui,
-                                            RichText::new(&conv.title)
-                                                .size(12.8)
-                                                .strong()
-                                                .color(theme::TEXT_PRIMARY),
-                                        );
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{} · {} msg{}",
-                                                conv.updated_at,
-                                                conv.message_count,
-                                                if conv.message_count == 1 { "" } else { "s" }
-                                            ))
-                                            .size(11.0)
-                                            .color(theme::TEXT_MUTED),
-                                        );
-                                    });
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            let btn = egui::Button::new(
-                                                RichText::new("Continue →")
-                                                    .size(11.5)
-                                                    .strong()
-                                                    .color(theme::ACCENT),
-                                            )
-                                            .fill(Color32::TRANSPARENT)
-                                            .stroke(Stroke::NONE);
-                                            if ui
-                                                .add(btn)
-                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                                .clicked()
-                                            {
-                                                continue_conv_id = Some(conv.id);
-                                            }
-                                        },
-                                    );
-                                });
-                            }
-                        });
-                    }
                 });
         } else {
             // === STRUCTURED INCIDENT TIMELINE (Never yanks user to bottom!) ===
@@ -2312,9 +2268,6 @@ impl TierZeroApp {
 
         if let Some(t) = copy_toast {
             self.set_toast(t);
-        }
-        if let Some(cid) = continue_conv_id {
-            self.continue_saved_conversation(ctx, cid);
         }
         if approve_clicked {
             self.approve_pending_action(ctx);
