@@ -6,8 +6,9 @@
 
 > Stop paying $100/mo for 800 MB Electron screen-watching agents or pasting screenshots into forgetful browser chats every time your mic, audio, Wi-Fi, or GPU breaks.
 
-<!-- Replace with your 30-second launch demo GIF/video -->
-<!-- ![TierZero Demo](docs/demo.gif) -->
+![TierZero Demo](docs/demo.gif)
+
+*Real recording on Bluefin Linux (running on free OpenRouter models — Gemma 4 26B + Nemotron 3.5 Super).*
 
 ---
 
@@ -59,6 +60,20 @@
 │  └── agent.rs         Once-per-chat snapshot + dual Plain/Tech engine   │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
+
+---
+
+## Supported Model Providers
+
+Currently, **only these model providers are supported**:
+
+- **Claude (Anthropic)** — direct API key (`sk-ant-...`)
+- **Gemini (Google AI Studio)** — direct API key (`AIza...` / `AQ....`)
+- **OpenAI** — direct API key (`sk-...`)
+- **OpenRouter** — single API key (`sk-or-...`) with live searchable catalog (including free `:free` models)
+- **Local AI (Offline / Free)** — **Ollama**, **LM Studio**, or any local OpenAI-compatible server
+
+You can add multiple models at once and assign different ones to **Quick read-only checks**, **Problem solving & safe fixes**, **Permanent change safety check**, and **Saving fix notes to Memory**. Need another provider? Open an [Issue](https://github.com/The-Candid-Cat/TierZero/issues).
 
 ---
 
