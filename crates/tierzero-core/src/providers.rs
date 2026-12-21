@@ -45,6 +45,95 @@ pub struct ProviderReply {
     pub output_tokens: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThinkingLevel {
+    /// Disable hidden reasoning tokens for fast Read-Only lookups & Memory summaries
+    Off,
+    /// Balanced reasoning budget for diagnosing & fixing issues
+    Balanced,
+}
+
+impl ThinkingLevel {
+    fn from_bool(enabled: bool) -> Self {
+        if enabled {
+            Self::Balanced
+        } else {
+            Self::Off
+        }
+    }
+}
+
+/// Centralized wire-format translator so every provider honors the exact same ThinkingLevel policy.
+/// Returns `true` if a provider-specific thinking parameter was attached to `body`.
+fn apply_thinking_to_body(
+    provider: ProviderKind,
+    model_name: &str,
+    level: ThinkingLevel,
+    body: &mut Value,
+) -> bool {
+    match provider {
+        ProviderKind::Anthropic => match level {
+            ThinkingLevel::Balanced => {
+                body["thinking"] = json!({ "type": "enabled", "budget_tokens": 2048 });
+                true
+            }
+            ThinkingLevel::Off => false,
+        },
+        ProviderKind::Gemini => {
+            let budget = match level {
+                ThinkingLevel::Balanced => 2048,
+                ThinkingLevel::Off => 0,
+            };
+            body["generationConfig"]["thinkingConfig"] = json!({ "thinkingBudget": budget });
+            true
+        }
+        ProviderKind::OpenRouter => {
+            body["reasoning"] = match level {
+                ThinkingLevel::Balanced => json!({ "effort": "medium" }),
+                ThinkingLevel::Off => json!({ "enabled": false }),
+            };
+            true
+        }
+        ProviderKind::OpenAi => {
+            let lower = model_name.trim().to_lowercase();
+            let supports_effort = lower.starts_with("o1")
+                || lower.starts_with("o3")
+                || lower.starts_with("o4")
+                || lower.starts_with("gpt-5");
+            if supports_effort {
+                body["reasoning_effort"] = json!(match level {
+                    ThinkingLevel::Balanced => "medium",
+                    ThinkingLevel::Off => "low",
+                });
+                true
+            } else {
+                false
+            }
+        }
+        ProviderKind::LocalOpenAi => match level {
+            ThinkingLevel::Off => {
+                body["think"] = json!(false);
+                true
+            }
+            ThinkingLevel::Balanced => false,
+        },
+    }
+}
+
+fn is_thinking_param_error(status: u16, err_msg: &str) -> bool {
+    if status != 400 && status != 422 {
+        return false;
+    }
+    let lower = err_msg.to_lowercase();
+    lower.contains("think")
+        || lower.contains("reason")
+        || lower.contains("effort")
+        || lower.contains("budget")
+        || lower.contains("unsupported")
+        || lower.contains("unknown field")
+        || lower.contains("invalid")
+}
+
 pub fn call_provider(
     client: &Client,
     model: &ModelEntry,
@@ -54,6 +143,7 @@ pub fn call_provider(
     tools_enabled: bool,
     extended_thinking: bool,
 ) -> Result<ProviderReply> {
+    let thinking = ThinkingLevel::from_bool(extended_thinking);
     match model.provider {
         ProviderKind::Anthropic => call_anthropic(
             client,
@@ -62,11 +152,17 @@ pub fn call_provider(
             live_context,
             turns,
             tools_enabled,
-            extended_thinking,
+            thinking,
         ),
-        ProviderKind::Gemini => {
-            call_gemini(client, model, static_system, live_context, turns, tools_enabled)
-        }
+        ProviderKind::Gemini => call_gemini(
+            client,
+            model,
+            static_system,
+            live_context,
+            turns,
+            tools_enabled,
+            thinking,
+        ),
         ProviderKind::OpenAi | ProviderKind::OpenRouter | ProviderKind::LocalOpenAi => {
             call_openai_compat(
                 client,
@@ -75,7 +171,7 @@ pub fn call_provider(
                 live_context,
                 turns,
                 tools_enabled,
-                extended_thinking,
+                thinking,
             )
         }
     }
@@ -88,7 +184,7 @@ fn call_anthropic(
     live_context: &str,
     turns: &[TurnItem],
     tools_enabled: bool,
-    mut use_thinking: bool,
+    thinking: ThinkingLevel,
 ) -> Result<ProviderReply> {
     let mut messages = Vec::new();
     for t in turns {
@@ -148,19 +244,24 @@ fn call_anthropic(
         }
     ]);
 
+    let mut send_thinking = true;
     for attempt in 0..2 {
         let mut body = json!({
             "model": model.model_name.trim(),
-            "max_tokens": if use_thinking { 4096 } else { 1800 },
+            "max_tokens": if send_thinking && thinking == ThinkingLevel::Balanced { 4096 } else { 1800 },
             "system": system_blocks,
             "messages": messages,
         });
         if tools_enabled {
             body["tools"] = anthropic_tools_schema();
         }
-        if use_thinking {
-            body["thinking"] = json!({ "type": "enabled", "budget_tokens": 2048 });
-        }
+        let attached_thinking = send_thinking
+            && apply_thinking_to_body(
+                ProviderKind::Anthropic,
+                &model.model_name,
+                thinking,
+                &mut body,
+            );
 
         let resp = client
             .post("https://api.anthropic.com/v1/messages")
@@ -179,8 +280,11 @@ fn call_anthropic(
             let err_msg = payload["error"]["message"]
                 .as_str()
                 .unwrap_or("Anthropic API error");
-            if attempt == 0 && use_thinking && err_msg.to_lowercase().contains("thinking") {
-                use_thinking = false;
+            if attempt == 0
+                && attached_thinking
+                && is_thinking_param_error(status.as_u16(), err_msg)
+            {
+                send_thinking = false;
                 continue;
             }
             return Err(anyhow!("Claude ({}): {}", status, err_msg));
@@ -253,6 +357,7 @@ fn call_gemini(
     live_context: &str,
     turns: &[TurnItem],
     tools_enabled: bool,
+    thinking: ThinkingLevel,
 ) -> Result<ProviderReply> {
     let mut contents = Vec::new();
     for t in turns {
@@ -306,96 +411,116 @@ fn call_gemini(
     }
 
     let full_system = format!("{}\n\n{}", static_system, live_context);
-    let mut body = json!({
-        "systemInstruction": {
-            "parts": [{ "text": full_system }]
-        },
-        "contents": contents,
-        "generationConfig": {
-            "maxOutputTokens": 2048
-        }
-    });
-    if tools_enabled {
-        body["tools"] = json!([{
-            "functionDeclarations": gemini_tools_schema()
-        }]);
-    }
-
     let model_id = model.model_name.trim().trim_start_matches("models/");
     let url = format!(
         "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
         model_id
     );
-    let resp = client
-        .post(&url)
-        .header("x-goog-api-key", model.api_key.trim())
-        .header("content-type", "application/json")
-        .json(&body)
-        .send()?;
 
-    let status = resp.status();
-    let payload: Value = resp
-        .json()
-        .map_err(|e| anyhow!("Gemini response error (HTTP {}): {}", status, e))?;
-
-    if !status.is_success() {
-        let err_msg = payload["error"]["message"]
-            .as_str()
-            .unwrap_or("Gemini API error");
-        return Err(anyhow!("Gemini ({}): {}", status, err_msg));
-    }
-
-    let parts = payload["candidates"][0]["content"]["parts"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-
-    let mut text_parts = Vec::new();
-    let mut thinking_parts = Vec::new();
-    let mut tool_calls = Vec::new();
-
-    for (idx, p) in parts.iter().enumerate() {
-        if p["thought"].as_bool() == Some(true) {
-            if let Some(t) = p["text"].as_str() {
-                if !t.trim().is_empty() {
-                    thinking_parts.push(t.trim().to_string());
-                }
+    let mut send_thinking = true;
+    for attempt in 0..2 {
+        let mut body = json!({
+            "systemInstruction": {
+                "parts": [{ "text": full_system }]
+            },
+            "contents": contents,
+            "generationConfig": {
+                "maxOutputTokens": if thinking == ThinkingLevel::Balanced { 4096 } else { 2048 }
             }
-        } else if let Some(t) = p["text"].as_str() {
-            if !t.trim().is_empty() {
-                text_parts.push(t.to_string());
-            }
-        } else if let Some(fc) = p.get("functionCall") {
-            let name = fc["name"].as_str().unwrap_or_default().to_string();
-            let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
-            tool_calls.push(ProviderToolCall {
-                id: format!("gem_call_{}", idx),
-                name,
-                input: args,
-            });
+        });
+        if tools_enabled {
+            body["tools"] = json!([{
+                "functionDeclarations": gemini_tools_schema()
+            }]);
         }
+        let attached_thinking = send_thinking
+            && apply_thinking_to_body(
+                ProviderKind::Gemini,
+                &model.model_name,
+                thinking,
+                &mut body,
+            );
+
+        let resp = client
+            .post(&url)
+            .header("x-goog-api-key", model.api_key.trim())
+            .header("content-type", "application/json")
+            .json(&body)
+            .send()?;
+
+        let status = resp.status();
+        let payload: Value = resp
+            .json()
+            .map_err(|e| anyhow!("Gemini response error (HTTP {}): {}", status, e))?;
+
+        if !status.is_success() {
+            let err_msg = payload["error"]["message"]
+                .as_str()
+                .unwrap_or("Gemini API error");
+            if attempt == 0
+                && attached_thinking
+                && is_thinking_param_error(status.as_u16(), err_msg)
+            {
+                send_thinking = false;
+                continue;
+            }
+            return Err(anyhow!("Gemini ({}): {}", status, err_msg));
+        }
+
+        let parts = payload["candidates"][0]["content"]["parts"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+
+        let mut text_parts = Vec::new();
+        let mut thinking_parts = Vec::new();
+        let mut tool_calls = Vec::new();
+
+        for (idx, p) in parts.iter().enumerate() {
+            if p["thought"].as_bool() == Some(true) {
+                if let Some(t) = p["text"].as_str() {
+                    if !t.trim().is_empty() {
+                        thinking_parts.push(t.trim().to_string());
+                    }
+                }
+            } else if let Some(t) = p["text"].as_str() {
+                if !t.trim().is_empty() {
+                    text_parts.push(t.to_string());
+                }
+            } else if let Some(fc) = p.get("functionCall") {
+                let name = fc["name"].as_str().unwrap_or_default().to_string();
+                let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
+                tool_calls.push(ProviderToolCall {
+                    id: format!("gem_call_{}", idx),
+                    name,
+                    input: args,
+                });
+            }
+        }
+
+        let inp = payload["usageMetadata"]["promptTokenCount"]
+            .as_u64()
+            .unwrap_or(0);
+        let out = payload["usageMetadata"]["candidatesTokenCount"]
+            .as_u64()
+            .unwrap_or(0);
+
+        return Ok(ProviderReply {
+            text: text_parts.join("\n\n"),
+            reasoning: if thinking_parts.is_empty() {
+                None
+            } else {
+                Some(thinking_parts.join("\n\n"))
+            },
+            tool_calls,
+            raw_anthropic_content: None,
+            estimated_usd: 0.0, // Free tier / varies
+            input_tokens: inp,
+            output_tokens: out,
+        });
     }
 
-    let inp = payload["usageMetadata"]["promptTokenCount"]
-        .as_u64()
-        .unwrap_or(0);
-    let out = payload["usageMetadata"]["candidatesTokenCount"]
-        .as_u64()
-        .unwrap_or(0);
-
-    Ok(ProviderReply {
-        text: text_parts.join("\n\n"),
-        reasoning: if thinking_parts.is_empty() {
-            None
-        } else {
-            Some(thinking_parts.join("\n\n"))
-        },
-        tool_calls,
-        raw_anthropic_content: None,
-        estimated_usd: 0.0, // Free tier / varies
-        input_tokens: inp,
-        output_tokens: out,
-    })
+    Err(anyhow!("Gemini request failed"))
 }
 
 fn call_openai_compat(
@@ -405,7 +530,7 @@ fn call_openai_compat(
     live_context: &str,
     turns: &[TurnItem],
     tools_enabled: bool,
-    extended_thinking: bool,
+    thinking: ThinkingLevel,
 ) -> Result<ProviderReply> {
     let base_url = match model.provider {
         ProviderKind::OpenAi => "https://api.openai.com/v1".to_string(),
@@ -464,7 +589,7 @@ fn call_openai_compat(
     }
 
     let mut send_tools = tools_enabled;
-    let mut send_reasoning = model.provider == ProviderKind::OpenRouter;
+    let mut send_thinking = true;
     for attempt in 0..3 {
         let mut body = json!({
             "model": model.model_name.trim(),
@@ -473,15 +598,8 @@ fn call_openai_compat(
         if send_tools {
             body["tools"] = openai_tools_schema();
         }
-        // Respect extended_thinking on OpenRouter so fast Read-Only lookups & summaries don't
-        // burn 20-40s generating hidden thinking tokens, and fixes cap reasoning cleanly.
-        if send_reasoning {
-            if extended_thinking {
-                body["reasoning"] = json!({ "effort": "medium" });
-            } else {
-                body["reasoning"] = json!({ "enabled": false });
-            }
-        }
+        let attached_thinking = send_thinking
+            && apply_thinking_to_body(model.provider, &model.model_name, thinking, &mut body);
 
         let mut req = client
             .post(&endpoint)
@@ -510,16 +628,12 @@ fn call_openai_compat(
                 .or_else(|| payload["error"].as_str())
                 .unwrap_or("API error");
             let err_lower = err_msg.to_lowercase();
-            // If an OpenRouter backend rejects the optional `reasoning` param, retry cleanly without it
+            // If any backend rejects the optional thinking/reasoning param, retry cleanly without it
             if attempt < 2
-                && send_reasoning
-                && status.as_u16() == 400
-                && (err_lower.contains("reason")
-                    || err_lower.contains("effort")
-                    || err_lower.contains("unsupported")
-                    || err_lower.contains("invalid"))
+                && attached_thinking
+                && is_thinking_param_error(status.as_u16(), err_msg)
             {
-                send_reasoning = false;
+                send_thinking = false;
                 continue;
             }
             // Some small local models don't support tool calling; retry once cleanly without tools
@@ -939,4 +1053,96 @@ fn gemini_tools_schema() -> Value {
             })
             .collect(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{apply_thinking_to_body, ThinkingLevel};
+    use crate::config::ProviderKind;
+    use serde_json::json;
+
+    #[test]
+    fn applies_unified_thinking_policy_across_all_providers() {
+        // Anthropic
+        let mut b = json!({});
+        assert!(!apply_thinking_to_body(
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-6",
+            ThinkingLevel::Off,
+            &mut b
+        ));
+        assert!(apply_thinking_to_body(
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-6",
+            ThinkingLevel::Balanced,
+            &mut b
+        ));
+        assert_eq!(b["thinking"]["budget_tokens"], 2048);
+
+        // Gemini
+        let mut g_off = json!({ "generationConfig": {} });
+        assert!(apply_thinking_to_body(
+            ProviderKind::Gemini,
+            "gemini-3.5-flash-lite",
+            ThinkingLevel::Off,
+            &mut g_off
+        ));
+        assert_eq!(g_off["generationConfig"]["thinkingConfig"]["thinkingBudget"], 0);
+        let mut g_bal = json!({ "generationConfig": {} });
+        assert!(apply_thinking_to_body(
+            ProviderKind::Gemini,
+            "gemini-3.5-flash-lite",
+            ThinkingLevel::Balanced,
+            &mut g_bal
+        ));
+        assert_eq!(
+            g_bal["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            2048
+        );
+
+        // OpenRouter
+        let mut or_off = json!({});
+        assert!(apply_thinking_to_body(
+            ProviderKind::OpenRouter,
+            "nvidia/nemotron-3.5-super-vl:free",
+            ThinkingLevel::Off,
+            &mut or_off
+        ));
+        assert_eq!(or_off["reasoning"]["enabled"], false);
+        let mut or_bal = json!({});
+        assert!(apply_thinking_to_body(
+            ProviderKind::OpenRouter,
+            "nvidia/nemotron-3.5-super-vl:free",
+            ThinkingLevel::Balanced,
+            &mut or_bal
+        ));
+        assert_eq!(or_bal["reasoning"]["effort"], "medium");
+
+        // OpenAI (reasoning vs non-reasoning)
+        let mut oai_4 = json!({});
+        assert!(!apply_thinking_to_body(
+            ProviderKind::OpenAi,
+            "gpt-4.1",
+            ThinkingLevel::Off,
+            &mut oai_4
+        ));
+        let mut oai_r = json!({});
+        assert!(apply_thinking_to_body(
+            ProviderKind::OpenAi,
+            "o4-mini",
+            ThinkingLevel::Off,
+            &mut oai_r
+        ));
+        assert_eq!(oai_r["reasoning_effort"], "low");
+
+        // Local AI
+        let mut loc_off = json!({});
+        assert!(apply_thinking_to_body(
+            ProviderKind::LocalOpenAi,
+            "gemma4:e4b",
+            ThinkingLevel::Off,
+            &mut loc_off
+        ));
+        assert_eq!(loc_off["think"], false);
+    }
 }
