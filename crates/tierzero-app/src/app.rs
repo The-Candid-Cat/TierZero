@@ -1342,7 +1342,7 @@ impl TierZeroApp {
         let mut quick_prompt: Option<String> = None;
         let mut go_settings = false;
         let mut quick_undo_id: Option<i64> = None;
-        let panel_w = ui.available_width().max(200.0);
+        let panel_w = (ui.available_width() - 10.0).max(200.0);
 
         ScrollArea::vertical()
             .id_salt("workbench_home_scroll")
@@ -1404,7 +1404,7 @@ impl TierZeroApp {
                 }
 
                 // Instant 1-Second Machine X-Ray Card (immediate value even on a "healthy" PC!)
-                ui.add_space(12.0);
+                ui.add_space(8.0);
                 let xray_inner_w = (panel_w - 28.0).max(140.0);
                 let mut rescan_xray = false;
                 theme::card_frame(theme::BG_SURFACE).show(ui, |ui| {
@@ -1521,7 +1521,7 @@ impl TierZeroApp {
                     });
                 }
 
-                ui.add_space(12.0);
+                ui.add_space(8.0);
 
                 // 2x2 Actionable Live Bento Grid
                 let tile_w = ((panel_w - 10.0) / 2.0).max(120.0);
@@ -1625,7 +1625,7 @@ impl TierZeroApp {
                     .find(|c| c.kind == "action" && c.status == "active")
                     .cloned()
                 {
-                    ui.add_space(14.0);
+                    ui.add_space(8.0);
                     let card_w = (panel_w - 24.0).max(140.0);
                     egui::Frame::new()
                         .fill(theme::BG_SURFACE)
@@ -1668,7 +1668,7 @@ impl TierZeroApp {
                 }
 
                 // Quiet keyboard shortcut hints + model prompt
-                ui.add_space(16.0);
+                ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     theme::kbd_hint(ui, "Ctrl+K");
                     ui.label(RichText::new("focus").size(11.0).color(theme::TEXT_MUTED));
@@ -1693,6 +1693,7 @@ impl TierZeroApp {
                         );
                     }
                 });
+                ui.add_space(8.0);
             });
 
         if go_settings {
@@ -3073,6 +3074,15 @@ impl TierZeroApp {
                         .size(12.0)
                         .color(theme::TEXT_MUTED),
                     );
+                    if !self.profile.device_model.is_empty() {
+                        ui.add_space(2.0);
+                        theme::wrap_label(
+                            ui,
+                            RichText::new(&self.profile.device_model)
+                                .size(12.0)
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                    }
                 });
                 ui.add_space(10.0);
 

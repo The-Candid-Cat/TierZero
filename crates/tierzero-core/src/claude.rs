@@ -677,6 +677,24 @@ impl ClaudeEngine {
             // Execute read-only / auto tools and feed results back
             let mut results = Vec::new();
             for call in &reply.tool_calls {
+                // Pre-validate read-only terminal commands BEFORE emitting UI progress or traces.
+                // If a command is blocked by the read-only guard, feed the guard feedback back to
+                // the model silently so it retries cleanly without showing a fake green check in UI.
+                if call.name == "run_terminal_readonly" {
+                    let cmd = call.input["command"].as_str().unwrap_or("").trim();
+                    if let Err(blocked) = tools::validate_readonly_command(cmd) {
+                        results.push(ToolResultItem {
+                            call_id: call.id.clone(),
+                            tool_name: call.name.clone(),
+                            output: format!(
+                                "BLOCKED BY READ-ONLY GUARD: {}\nRewrite as a clean read-only command using simple pipes/semicolons (no $(), backticks, file redirects, or mutating commands), or use propose_action if a write is needed.",
+                                blocked
+                            ),
+                        });
+                        continue;
+                    }
+                }
+
                 let step_label = match call.name.as_str() {
                     "run_terminal_readonly" => call.input["reason"]
                         .as_str()
@@ -1346,8 +1364,8 @@ fn build_static_system_prompt(_config: &AppConfig) -> String {
      CORE WORKFLOW:\n\
      0. BE FAST — DO NOT RE-RUN WHAT YOU ALREADY KNOW: Before running any terminal command, check the Machine Profile, prior conversation turns, and `[Prior terminal outputs already collected in this turn]`. If the user's follow-up question can already be answered from what you just checked (e.g. disk paths, folders, drive mounts, errors already shown), answer IMMEDIATELY with ZERO tool calls!\n\
      1. USE YOUR SESSION CONTEXT: The user's Machine Profile (including immutable OS rules like Bluefin/Silverblue!), live health, Machine Memory, recent Command Log, and terminal history were captured at the start of this chat. Only call `refresh_live_context` if the user switches to a brand-new topic or you need fresher live metrics.\n\
-     2. INVESTIGATE DIRECTLY IN THE TERMINAL: Only when new information is actually needed, use `run_terminal_readonly` (combine related quick checks into 1 command using `&&` or `;` instead of 4 separate round-trips!). Always give a clear 1-line `reason`.\n\
-     3. REASON BEFORE CONCLUDING: Verify causes with read-only checks before suggesting fixes.\n\
+     2. INVESTIGATE DIRECTLY IN THE TERMINAL: Only when new information is actually needed, use `run_terminal_readonly` (combine related quick checks into 1 command using `&&` or `;` instead of 4 separate round-trips!). Keep read-only commands clean: use simple pipes `|`, `;`, `&&`, `grep`, `cat`, `ls`, `find` — avoid `$(...)`, backticks, or `>` file redirects so they run cleanly on the first try. Always give a clear 1-line `reason`.\n\
+     3. VERIFY BEFORE CONCLUDING — NEVER OVERCLAIM: Only state as fact what your terminal output actually proved. Clearly separate what this OS currently exposes from what the hardware or another OS (like Windows/macOS) can do — for hardware/backlight/power/fan/hotkey questions, check vendor kernel drivers & firmware interfaces (e.g., `lsmod` for `*_wmi`/`*_acpi`, `/sys/class/leds`, `/sys/class/firmware-attributes`, power settings) in your first check before concluding Linux cannot control it. Never declare that the hardware or BIOS \"can't\" do something you haven't verified; if something is only a likely explanation (such as Windows vendor software vs. firmware), label it clearly as a possibility rather than a certainty.\n\
      4. FORMATTING COMMANDS: Wrap inline terminal commands in backticks (`` `cmd` ``), and put any command the user might want to copy into its own fenced code block (```bash ... ```).\n\
      5. PROPOSING CHANGES (`propose_action`):\n\
         - If reversible, set `reversibility: \"reversible\"` and ALWAYS provide an exact runnable `undo_command`.\n\

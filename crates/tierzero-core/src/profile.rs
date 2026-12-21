@@ -15,7 +15,7 @@ pub struct DiskSummary {
     pub used_pct: f32,
 }
 
-pub const PROFILE_SCHEMA_VERSION: u32 = 3;
+pub const PROFILE_SCHEMA_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MachineProfile {
@@ -23,6 +23,8 @@ pub struct MachineProfile {
     pub schema_version: u32,
     pub collected_at: DateTime<Utc>,
     pub hostname: String,
+    #[serde(default)]
+    pub device_model: String,
     pub os_name: String,
     pub os_version: String,
     pub kernel: String,
@@ -76,6 +78,7 @@ impl MachineProfile {
         sys.refresh_cpu_all();
 
         let hostname = System::host_name().unwrap_or_else(|| "unknown".into());
+        let device_model = detect_device_model();
         let (os_name, os_version, is_immutable_os, immutable_notes) = detect_os_details();
         let kernel = System::kernel_version().unwrap_or_else(|| "unknown".into());
         let arch = std::env::consts::ARCH.to_string();
@@ -125,6 +128,7 @@ impl MachineProfile {
             schema_version: PROFILE_SCHEMA_VERSION,
             collected_at: Utc::now(),
             hostname,
+            device_model,
             os_name,
             os_version,
             kernel,
@@ -147,10 +151,17 @@ impl MachineProfile {
     /// Compact, structured system context block designed for prompt caching.
     pub fn to_prompt_context(&self) -> String {
         let mut out = String::new();
-        out.push_str(&format!(
-            "- Device: {} ({})\n- OS: {} {} (kernel {})\n",
-            self.hostname, self.arch, self.os_name, self.os_version, self.kernel
-        ));
+        if self.device_model.is_empty() {
+            out.push_str(&format!(
+                "- Device: {} ({})\n- OS: {} {} (kernel {})\n",
+                self.hostname, self.arch, self.os_name, self.os_version, self.kernel
+            ));
+        } else {
+            out.push_str(&format!(
+                "- Device: {} — {} ({})\n- OS: {} {} (kernel {})\n",
+                self.device_model, self.hostname, self.arch, self.os_name, self.os_version, self.kernel
+            ));
+        }
         if self.is_immutable_os {
             out.push_str(&format!(
                 "- IMPORTANT IMMUTABLE OS RULE: {}\n",
@@ -240,6 +251,92 @@ fn collect_disks() -> Vec<DiskSummary> {
         });
     }
     result
+}
+
+#[allow(dead_code)]
+fn is_generic_dmi(s: &str) -> bool {
+    let lower = s.trim().to_lowercase();
+    lower.is_empty()
+        || lower == "none"
+        || lower == "n/a"
+        || lower == "default string"
+        || lower == "system product name"
+        || lower == "system manufacturer"
+        || lower == "to be filled by o.e.m."
+        || lower == "not specified"
+}
+
+fn detect_device_model() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        let read_dmi = |file: &str| -> String {
+            fs::read_to_string(format!("/sys/class/dmi/id/{}", file))
+                .unwrap_or_default()
+                .trim()
+                .to_string()
+        };
+        let vendor = read_dmi("sys_vendor");
+        let product = read_dmi("product_name");
+        let board_vendor = read_dmi("board_vendor");
+        let board_name = read_dmi("board_name");
+
+        let mut model = if !is_generic_dmi(&product) {
+            if !is_generic_dmi(&vendor)
+                && !product.to_lowercase().starts_with(&vendor.to_lowercase())
+            {
+                format!("{} {}", vendor, product)
+            } else {
+                product
+            }
+        } else if !is_generic_dmi(&board_name) {
+            if !is_generic_dmi(&board_vendor)
+                && !board_name
+                    .to_lowercase()
+                    .starts_with(&board_vendor.to_lowercase())
+            {
+                format!("{} {}", board_vendor, board_name)
+            } else {
+                board_name
+            }
+        } else {
+            String::new()
+        };
+
+        // Append form factor hint if not already obvious in the product name
+        let chassis = read_dmi("chassis_type").parse::<u32>().ok();
+        let lower = model.to_lowercase();
+        if !model.is_empty() && !lower.contains("laptop") && !lower.contains("notebook") && !lower.contains("desktop") {
+            match chassis {
+                Some(8 | 9 | 10 | 14 | 31 | 32) => model.push_str(" (Laptop)"),
+                Some(3 | 4 | 5 | 6 | 7 | 15 | 16) => model.push_str(" (Desktop)"),
+                _ => {}
+            }
+        }
+        model
+    }
+    #[cfg(target_os = "macos")]
+    {
+        run_quick("sysctl", &["-n", "hw.model"])
+            .filter(|s| !is_generic_dmi(s))
+            .unwrap_or_default()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        run_quick(
+            "powershell",
+            &[
+                "-NoProfile",
+                "-Command",
+                "(Get-CimInstance Win32_ComputerSystem | Select-Object -First 1 | ForEach-Object { ($_.Manufacturer + ' ' + $_.Model).Trim() })",
+            ],
+        )
+        .filter(|s| !is_generic_dmi(s))
+        .unwrap_or_default()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    {
+        String::new()
+    }
 }
 
 fn detect_os_details() -> (String, String, bool, String) {
