@@ -764,7 +764,7 @@ fn tool_specs() -> Vec<(&'static str, &'static str, Value)> {
     vec![
         (
             "run_terminal_readonly",
-            "Auto-runs ANY strictly read-only terminal command directly (Linux sh / Windows PowerShell) and returns stdout/stderr. Every run is logged with your reason.",
+            "Auto-runs ANY strictly read-only terminal command directly (Linux sh / Windows PowerShell) and returns stdout/stderr. Keep using this until the root cause is proven — never tell the user to run diagnostic commands themselves. Every run is logged with your reason.",
             json!({
                 "type": "object",
                 "properties": {
@@ -838,7 +838,7 @@ fn tool_specs() -> Vec<(&'static str, &'static str, Value)> {
         ),
         (
             "propose_action",
-            "Proposes a state-changing terminal command. Always provide an exact undo_command for reversible fixes and stark plain-English consequence_plain for irreversible commands.",
+            "Executes or proposes a state-changing terminal fix directly (auto-runs reversible fixes when enabled, or shows a 1-click Run Fix / warning card). Call this immediately whenever a fix is needed — never tell the user to copy-paste terminal commands themselves. Always provide an exact undo_command for reversible fixes and stark plain-English consequence_plain for irreversible commands.",
             json!({
                 "type": "object",
                 "properties": {

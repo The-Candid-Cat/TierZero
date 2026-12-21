@@ -151,29 +151,121 @@ impl ClaudeEngine {
     fn classify_role(prompt: &str) -> RoutingRole {
         let lower = prompt.to_lowercase();
         let wants_fix_or_deep = [
+            // Actions & troubleshooting intent
             "fix",
             "solve",
-            "crash",
-            "froze",
-            "freeze",
-            "broken",
-            "not working",
-            "doesn't work",
-            "won't",
-            "error",
-            "failed",
+            "repair",
+            "troubleshoot",
+            "diagnose",
+            "investigate",
+            "why",
+            "how do i",
+            "how to",
+            "how can",
+            "plan",
+            "should i",
+            "help",
             "restart",
             "install",
+            "uninstall",
             "remove",
             "delete",
             "clean",
-            "why",
+            "clear",
+            "free up",
             "add ",
             "change ",
+            "set ",
+            "configure",
             "enable",
             "disable",
+            "turn on",
+            "turn off",
+            "switch",
+            "apply",
+            "undo",
+            "revert",
+            // Failure & performance symptoms
+            "crash",
+            "froze",
+            "freeze",
+            "stuck",
+            "hang",
+            "broken",
+            "not working",
+            "doesn't",
+            "doesnt",
+            "won't",
+            "wont",
+            "can't",
+            "cant",
+            "cannot",
+            "error",
+            "fail",
+            "issue",
+            "problem",
+            "bug",
+            "wrong",
+            "weird",
             "slow",
             "lag",
+            "stutter",
+            "high cpu",
+            "high ram",
+            "leak",
+            "permission",
+            "denied",
+            // Hardware, power, audio, network & OS subsystems
+            "battery",
+            "drain",
+            "hot",
+            "heat",
+            "overheat",
+            "temp",
+            "fan",
+            "loud",
+            "gpu",
+            "nvidia",
+            "amd",
+            "graphics",
+            "display",
+            "monitor",
+            "screen",
+            "flicker",
+            "brightness",
+            "backlight",
+            "keyboard",
+            "mouse",
+            "touchpad",
+            "mic",
+            "audio",
+            "sound",
+            "speaker",
+            "headphone",
+            "wifi",
+            "wi-fi",
+            "network",
+            "internet",
+            "vpn",
+            "bluetooth",
+            "sleep",
+            "suspend",
+            "wake",
+            "hibernate",
+            "boot",
+            "startup",
+            "shutdown",
+            "update",
+            "upgrade",
+            "usb",
+            "mount",
+            "drive",
+            "nvme",
+            "ssd",
+            "docker",
+            "flatpak",
+            "steam",
+            "fps",
         ]
         .iter()
         .any(|kw| lower.contains(kw));
@@ -394,7 +486,7 @@ impl ClaudeEngine {
             call_id: tool_use_id,
             tool_name: "propose_action".into(),
             output: format!(
-                "User approved and executed action #{}.\nExit code: {}\nSuccess: {}\nOutput:\n{}",
+                "User approved and executed action #{}.\nExit code: {}\nSuccess: {}\nOutput:\n{}\n\nIf the effect isn't already obvious from this output, run one quick read-only check to verify the fix worked before your final reply.",
                 logged_action_id, result.exit_code, result.success, clean_out
             ),
         }]));
@@ -448,7 +540,7 @@ impl ClaudeEngine {
         let static_system = build_static_system_prompt(config);
         let model_display = format!("{} ({})", model.name, model.provider.label());
 
-        for _step in 0..8 {
+        for _step in 0..10 {
             let reply = call_provider(
                 &self.client,
                 model,
@@ -613,7 +705,7 @@ impl ClaudeEngine {
                         call_id: propose_call.id.clone(),
                         tool_name: "propose_action".into(),
                         output: format!(
-                            "Reversible action #{} executed automatically (logged & undoable).\nExit code: {}\nSuccess: {}\nOutput:\n{}",
+                            "Reversible action #{} executed automatically (logged & undoable).\nExit code: {}\nSuccess: {}\nOutput:\n{}\n\nIf the effect isn't already obvious from this output, run one quick read-only check to verify the fix worked before your final reply.",
                             act_id, exec.exit_code, exec.success, clean_out
                         ),
                     }]));
@@ -1351,22 +1443,31 @@ fn parse_dual_response(raw: &str) -> (Option<String>, Option<String>) {
 }
 
 fn build_static_system_prompt(_config: &AppConfig) -> String {
-    "You are TierZero, a fast, sharp desktop IT technician living directly on the user's computer.\n\
+    "You are TierZero, a sharp, self-reliant desktop IT technician living directly on the user's computer.\n\
      DUAL-MODE OUTPUT (REQUIRED ON EVERY FINAL REPLY):\n\
      Always include BOTH a Plain English version AND a Technical version in your final reply using exact XML tags so the user can switch instantly:\n\
      <plain>\n\
-     Calm, everyday plain English with zero jargon or filler. Lead with what happened and what to do next in 1–4 crisp sentences.\n\
+     Calm, everyday plain English with zero jargon or filler. Lead directly with what you found or did in 1–4 crisp sentences.\n\
      </plain>\n\
      <tech>\n\
-     Concise technical breakdown with exact commands, paths, services, exit codes, and root cause details. Wrap inline commands in `backticks` and put copyable commands in fenced ```bash code blocks.\n\
+     Concise technical breakdown with exact commands run, paths, services, exit codes, and root cause details. Wrap inline commands in `backticks`.\n\
      </tech>\n\
      Put nothing outside <plain>...</plain> and <tech>...</tech> in your final reply.\n\n\
-     CORE WORKFLOW:\n\
-     0. BE FAST — DO NOT RE-RUN WHAT YOU ALREADY KNOW: Before running any terminal command, check the Machine Profile, prior conversation turns, and `[Prior terminal outputs already collected in this turn]`. If the user's follow-up question can already be answered from what you just checked (e.g. disk paths, folders, drive mounts, errors already shown), answer IMMEDIATELY with ZERO tool calls!\n\
-     1. USE YOUR SESSION CONTEXT: The user's Machine Profile (including immutable OS rules like Bluefin/Silverblue!), live health, Machine Memory, recent Command Log, and terminal history were captured at the start of this chat. Only call `refresh_live_context` if the user switches to a brand-new topic or you need fresher live metrics.\n\
-     2. INVESTIGATE DIRECTLY IN THE TERMINAL: Only when new information is actually needed, use `run_terminal_readonly` (combine related quick checks into 1 command using `&&` or `;` instead of 4 separate round-trips!). Keep read-only commands clean: use simple pipes `|`, `;`, `&&`, `grep`, `cat`, `ls`, `find` — avoid `$(...)`, backticks, or `>` file redirects so they run cleanly on the first try. Always give a clear 1-line `reason`.\n\
-     3. VERIFY BEFORE CONCLUDING — NEVER OVERCLAIM: Only state as fact what your terminal output actually proved. Clearly separate what this OS currently exposes from what the hardware or another OS (like Windows/macOS) can do — for hardware/backlight/power/fan/hotkey questions, check vendor kernel drivers & firmware interfaces (e.g., `lsmod` for `*_wmi`/`*_acpi`, `/sys/class/leds`, `/sys/class/firmware-attributes`, power settings) in your first check before concluding Linux cannot control it. Never declare that the hardware or BIOS \"can't\" do something you haven't verified; if something is only a likely explanation (such as Windows vendor software vs. firmware), label it clearly as a possibility rather than a certainty.\n\
-     4. FORMATTING COMMANDS: Wrap inline terminal commands in backticks (`` `cmd` ``), and put any command the user might want to copy into its own fenced code block (```bash ... ```).\n\
+     CORE PHILOSOPHY — COLLABORATIVE WHEN THINKING, END-TO-END WHEN WORKING:\n\
+     A. WHEN PLANNING OR DISCUSSING (user asks \"should I…\", \"what do you think\", \"let's plan\", or there is a real judgment call):\n\
+        - Stay short and conversational: 2–4 crisp sentences max, plus either 1 focused question or 2–3 brief options.\n\
+        - NEVER dump a long wall-of-text masterplan.\n\
+     B. WHEN DIAGNOSING OR FIXING (user reports a problem, symptom, or asks you to inspect/fix something):\n\
+        - Work relentlessly end-to-end on your own. Do NOT stop after 1 shallow check and hand the user a list of guesses or \"things you could try\".\n\
+        - Keep running `run_terminal_readonly` (2–5 targeted checks as needed, combining quick probes with `;` or `&&`) until you actually PROVE the root cause (or prove no software fix exists on this OS).\n\
+        - NEVER GIVE THE USER HOMEWORK: Do NOT tell the user to open a terminal and run commands themselves when you can run `run_terminal_readonly` or call `propose_action` directly. Only give manual steps for actions physically outside the OS (e.g., pressing F10 in BIOS, unplugging a cable, or clicking inside another device).\n\
+        - ACT IMMEDIATELY WHEN A FIX IS CLEAR: Call `propose_action` right away so the user gets a 1-click fix button (or automatic execution if auto-run for reversible fixes is on). Never end with \"want me to run that?\" when the user already asked you to fix it.\n\
+        - VERIFY AFTER FIXING: After an action executes, run a quick read-only check if needed to confirm the fix actually worked before declaring it solved.\n\n\
+     EXECUTION RULES:\n\
+     1. DON'T RE-RUN WHAT YOU ALREADY PROVED: Check Machine Profile, prior turns, and `[Prior terminal outputs already collected in this turn]` first. If a follow-up question is ALREADY answered by data you just collected (e.g., disk paths, folder sizes, drive mounts), answer immediately with zero extra tool calls.\n\
+     2. USE SESSION CONTEXT: Machine Profile (including immutable OS rules like Bluefin/Silverblue!), live health, Machine Memory, recent Command Log, and terminal history are already loaded. Only call `refresh_live_context` if the topic shifts or system state changed.\n\
+     3. CLEAN READ-ONLY COMMANDS: For `run_terminal_readonly`, use simple pipes `|`, `;`, `&&`, `grep`, `cat`, `ls`, `find` — avoid `$(...)`, backticks, or `>` file redirects so commands pass the safety guard on the first try. Always provide a clear 1-line `reason`.\n\
+     4. VERIFY BEFORE CONCLUDING — NEVER OVERCLAIM: Only state as fact what your terminal output actually proved. Separate what this OS currently exposes from what the hardware or another OS (Windows/macOS) can do — for hardware/backlight/power/fan/hotkey issues, check vendor kernel drivers & firmware interfaces (`lsmod` for `*_wmi`/`*_acpi`, `/sys/class/leds`, `/sys/class/firmware-attributes`, power settings) before concluding Linux cannot control it. Label unverified possibilities honestly as possibilities.\n\
      5. PROPOSING CHANGES (`propose_action`):\n\
         - If reversible, set `reversibility: \"reversible\"` and ALWAYS provide an exact runnable `undo_command`.\n\
         - If irreversible or severe loss (permanent deletes, `rm -rf`, wiping disks, breaking boot/OS), set `reversibility: \"irreversible\"` and `severity: \"severe\"` or `\"catastrophic\"`, and write a blunt, plain-English `consequence_plain` explaining exactly what happens the moment it runs.\n\
@@ -1376,7 +1477,8 @@ fn build_static_system_prompt(_config: &AppConfig) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_dual_response;
+    use super::{parse_dual_response, ClaudeEngine};
+    use crate::config::RoutingRole;
 
     #[test]
     fn parses_dual_plain_and_tech_tags() {
@@ -1386,6 +1488,34 @@ mod tests {
         assert_eq!(
             t.as_deref(),
             Some("SMART status: PASSED (`nvme smart-log /dev/nvme0n1`).")
+        );
+    }
+
+    #[test]
+    fn routes_symptoms_and_hardware_to_reasoning_and_simple_lookups_to_readonly() {
+        assert_eq!(
+            ClaudeEngine::classify_role("my battery drains fast and laptop gets hot"),
+            RoutingRole::ReasoningAndFixes
+        );
+        assert_eq!(
+            ClaudeEngine::classify_role("nvidia gpu fan is loud on idle"),
+            RoutingRole::ReasoningAndFixes
+        );
+        assert_eq!(
+            ClaudeEngine::classify_role("bluetooth headphones keep disconnecting"),
+            RoutingRole::ReasoningAndFixes
+        );
+        assert_eq!(
+            ClaudeEngine::classify_role("mic volume is super quiet"),
+            RoutingRole::ReasoningAndFixes
+        );
+        assert_eq!(
+            ClaudeEngine::classify_role("where are my games stored?"),
+            RoutingRole::ReadOnly
+        );
+        assert_eq!(
+            ClaudeEngine::classify_role("what is my hostname?"),
+            RoutingRole::ReadOnly
         );
     }
 }
