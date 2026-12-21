@@ -115,12 +115,12 @@ pub fn build_initial_context_snapshot(
         pulse.disk_used_pct,
         pulse.recent_error_count
     ));
-    live_context.push_str("\n## 2. MACHINE MEMORY LEDGER\n");
-    live_context.push_str(&memory.to_prompt_context(25));
-    live_context.push_str("\n## 3. RECENT TIERZERO COMMAND & ACTION LOG\n");
-    live_context.push_str(&audit.recent_actions_prompt_context(15));
-    live_context.push_str("\n## 4. USER'S RECENT TERMINAL HISTORY (Redacted)\n");
-    live_context.push_str(&shell_history_prompt_context(15, config.redaction_enabled));
+    live_context.push_str("\n## 2. MACHINE MEMORY LEDGER (latest 12; use search_memory for older)\n");
+    live_context.push_str(&memory.to_prompt_context(12));
+    live_context.push_str("\n## 3. RECENT TIERZERO COMMAND & ACTION LOG (latest 8)\n");
+    live_context.push_str(&audit.recent_actions_prompt_context(8));
+    live_context.push_str("\n## 4. USER'S RECENT TERMINAL HISTORY (Redacted, latest 8)\n");
+    live_context.push_str(&shell_history_prompt_context(8, config.redaction_enabled));
     if !config.team_cheat_sheet.trim().is_empty() {
         live_context.push_str("\n## 5. CHEAT SHEET\n");
         live_context.push_str(config.team_cheat_sheet.trim());
@@ -150,6 +150,59 @@ impl AgentEngine {
 
     fn classify_role(prompt: &str) -> RoutingRole {
         let lower = prompt.to_lowercase();
+
+        // Pure recall / memory / past-chat questions ("what were the storage fixes we found last time?")
+        // should go straight to the fast Read-Only model unless the user is also asking to run a change now.
+        let is_recall_question = [
+            "last time",
+            "earlier",
+            "previously",
+            "remember",
+            "remind me",
+            "what were",
+            "what did we",
+            "what fixes did",
+            "what was the",
+            "did we ",
+            "have we ",
+            "past fix",
+            "our discussion",
+            "our chat",
+            "we talked about",
+            "we found",
+        ]
+        .iter()
+        .any(|kw| lower.contains(kw));
+
+        let wants_immediate_action = [
+            "clear ",
+            "delete",
+            "remove",
+            "uninstall",
+            "install",
+            "restart",
+            "apply",
+            "undo",
+            "revert",
+            "run ",
+            "do it",
+            "fix ",
+            "fix it",
+            "fix this",
+            "clean it",
+            "clean them",
+            "enable",
+            "disable",
+            "turn on",
+            "turn off",
+        ]
+        .iter()
+        .any(|kw| lower.contains(kw));
+
+        if is_recall_question && !wants_immediate_action {
+            return RoutingRole::ReadOnly;
+        }
+
         let wants_fix_or_deep = [
             // Actions & troubleshooting intent
             "fix",
@@ -1512,6 +1565,22 @@ mod tests {
         assert_eq!(
             AgentEngine::classify_role("what is my hostname?"),
             RoutingRole::ReadOnly
+        );
+        assert_eq!(
+            AgentEngine::classify_role("What were the storage fixes we found last time?"),
+            RoutingRole::ReadOnly
+        );
+        assert_eq!(
+            AgentEngine::classify_role("What fixes did we find to free up storage last time?"),
+            RoutingRole::ReadOnly
+        );
+        assert_eq!(
+            AgentEngine::classify_role("clear those two caches"),
+            RoutingRole::ReasoningAndFixes
+        );
+        assert_eq!(
+            AgentEngine::classify_role("fix the storage issue we found last time"),
+            RoutingRole::ReasoningAndFixes
         );
     }
 }

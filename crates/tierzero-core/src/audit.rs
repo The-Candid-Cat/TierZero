@@ -152,7 +152,10 @@ impl AuditStore {
                 text TEXT NOT NULL,
                 reasoning TEXT,
                 model_used TEXT
-            );",
+            );
+            CREATE INDEX IF NOT EXISTS idx_cmd_session ON command_logs(session_id);
+            CREATE INDEX IF NOT EXISTS idx_cmd_kind_status ON command_logs(kind, status);
+            CREATE INDEX IF NOT EXISTS idx_msg_session ON conversation_messages(session_id);",
         )?;
         // Seamless migration for existing v0.2 databases
         let _ = conn.execute(
@@ -473,10 +476,31 @@ impl AuditStore {
             Ok(items) if !items.is_empty() => {
                 let mut out = String::new();
                 for c in items.into_iter().rev() {
-                    out.push_str(&format!(
-                        "- [#{} | {} | {} | status={}] {} — cmd: `{}` (reason: {})\n",
-                        c.id, c.created_at, c.kind, c.status, c.title, c.command, c.reason
-                    ));
+                    let cmd_short: String = c.command.trim().chars().take(120).collect();
+                    let cmd_ellipsis = if c.command.trim().chars().count() > 120 {
+                        "…"
+                    } else {
+                        ""
+                    };
+                    if c.reason.trim().is_empty() || c.reason.trim() == c.title.trim() {
+                        out.push_str(&format!(
+                            "- [#{} | {} | {} | {}] {} — `{}{}`\n",
+                            c.id, c.created_at, c.kind, c.status, c.title, cmd_short, cmd_ellipsis
+                        ));
+                    } else {
+                        let reason_short: String = c.reason.trim().chars().take(90).collect();
+                        out.push_str(&format!(
+                            "- [#{} | {} | {} | {}] {} — `{}{}` ({})\n",
+                            c.id,
+                            c.created_at,
+                            c.kind,
+                            c.status,
+                            c.title,
+                            cmd_short,
+                            cmd_ellipsis,
+                            reason_short
+                        ));
+                    }
                 }
                 out
             }

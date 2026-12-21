@@ -260,33 +260,32 @@ impl MemoryStore {
         Ok(())
     }
 
-    /// Formats recent machine memories for injection into Claude's cached context.
+    /// Formats recent machine memories compactly for injection into the initial context.
     pub fn to_prompt_context(&self, limit: usize) -> String {
+        fn clip(s: &str, max_chars: usize) -> String {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return "-".into();
+            }
+            let mut out: String = trimmed.chars().take(max_chars).collect();
+            if trimmed.chars().count() > max_chars {
+                out.push('…');
+            }
+            out
+        }
         match self.list(limit) {
             Ok(items) if !items.is_empty() => {
                 let mut out = String::new();
                 for e in items {
                     out.push_str(&format!(
-                        "- [{} | {}] {} — Symptom: {} | Cause: {} | Fix: {} | Undo: {}\n",
+                        "- [#{} | {} | {}] {} — Cause: {} | Fix: {} | Undo: {}\n",
+                        e.id,
                         e.created_at,
                         e.category,
-                        e.title,
-                        if e.symptom.is_empty() { "-" } else { &e.symptom },
-                        if e.root_cause.is_empty() {
-                            "-"
-                        } else {
-                            &e.root_cause
-                        },
-                        if e.solution.is_empty() {
-                            "-"
-                        } else {
-                            &e.solution
-                        },
-                        if e.revert_hint.is_empty() {
-                            "-"
-                        } else {
-                            &e.revert_hint
-                        },
+                        clip(&e.title, 90),
+                        clip(&e.root_cause, 140),
+                        clip(&e.solution, 160),
+                        clip(&e.revert_hint, 90),
                     ));
                 }
                 out

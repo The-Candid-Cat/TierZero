@@ -68,7 +68,15 @@ pub fn call_provider(
             call_gemini(client, model, static_system, live_context, turns, tools_enabled)
         }
         ProviderKind::OpenAi | ProviderKind::OpenRouter | ProviderKind::LocalOpenAi => {
-            call_openai_compat(client, model, static_system, live_context, turns, tools_enabled)
+            call_openai_compat(
+                client,
+                model,
+                static_system,
+                live_context,
+                turns,
+                tools_enabled,
+                extended_thinking,
+            )
         }
     }
 }
@@ -397,6 +405,7 @@ fn call_openai_compat(
     live_context: &str,
     turns: &[TurnItem],
     tools_enabled: bool,
+    extended_thinking: bool,
 ) -> Result<ProviderReply> {
     let base_url = match model.provider {
         ProviderKind::OpenAi => "https://api.openai.com/v1".to_string(),
@@ -455,13 +464,23 @@ fn call_openai_compat(
     }
 
     let mut send_tools = tools_enabled;
-    for attempt in 0..2 {
+    let mut send_reasoning = model.provider == ProviderKind::OpenRouter;
+    for attempt in 0..3 {
         let mut body = json!({
             "model": model.model_name.trim(),
             "messages": messages,
         });
         if send_tools {
             body["tools"] = openai_tools_schema();
+        }
+        // Respect extended_thinking on OpenRouter so fast Read-Only lookups & summaries don't
+        // burn 20-40s generating hidden thinking tokens, and fixes cap reasoning cleanly.
+        if send_reasoning {
+            if extended_thinking {
+                body["reasoning"] = json!({ "effort": "medium" });
+            } else {
+                body["reasoning"] = json!({ "enabled": false });
+            }
         }
 
         let mut req = client
@@ -490,12 +509,21 @@ fn call_openai_compat(
                 .as_str()
                 .or_else(|| payload["error"].as_str())
                 .unwrap_or("API error");
-            // Some small local models don't support tool calling; retry once cleanly without tools
-            if attempt == 0
-                && send_tools
-                && model.is_local()
-                && err_msg.to_lowercase().contains("tool")
+            let err_lower = err_msg.to_lowercase();
+            // If an OpenRouter backend rejects the optional `reasoning` param, retry cleanly without it
+            if attempt < 2
+                && send_reasoning
+                && status.as_u16() == 400
+                && (err_lower.contains("reason")
+                    || err_lower.contains("effort")
+                    || err_lower.contains("unsupported")
+                    || err_lower.contains("invalid"))
             {
+                send_reasoning = false;
+                continue;
+            }
+            // Some small local models don't support tool calling; retry once cleanly without tools
+            if attempt < 2 && send_tools && model.is_local() && err_lower.contains("tool") {
                 send_tools = false;
                 continue;
             }
@@ -535,7 +563,7 @@ fn call_openai_compat(
 
         let inp = payload["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
         let out = payload["usage"]["completion_tokens"].as_u64().unwrap_or(0);
-        let cost = if model.is_local() {
+        let cost = if model.is_local() || model.model_name.trim().ends_with(":free") {
             0.0
         } else {
             (inp as f64 * 2.0 + out as f64 * 8.0) / 1_000_000.0
